@@ -703,15 +703,16 @@ impl Config {
 
     /// Installation-only: a rejected NVRC setting must not prevent cleanup.
     pub fn validate_nvrc_settings(&self) -> Result<()> {
-        // Only the NVIDIA GPU images carry DCGM and IMEX, and an NVRC to start
-        // them. Do not require membership in shims_for_arch: the chart lists
-        // every enabled shim, including ones for other architectures.
+        // Only the NVIDIA GPU images, including the azure-gpus ones, carry DCGM
+        // and IMEX, and an NVRC to start them. Do not require membership in
+        // shims_for_arch: the chart lists every enabled shim, including ones
+        // for other architectures.
         for (var, what, shims) in [
             ("NVRC_ENABLE_DCGM", "DCGM", &self.nvrc_enable_dcgm),
             ("NVRC_ENABLE_IMEX", "IMEX", &self.nvrc_enable_imex),
         ] {
             for shim in shims {
-                if !shim.contains("nvidia-gpu") {
+                if !shim.contains("nvidia-gpu") && !shim.contains("azure-gpus") {
                     return Err(anyhow::anyhow!(
                         "{} references '{}', which is not an NVIDIA GPU shim. \
                          {} only runs in the NVIDIA GPU guest images.",
@@ -1769,6 +1770,19 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("NVRC_ENABLE_IMEX"));
         assert!(err.contains("not an NVIDIA GPU shim"));
+    }
+
+    #[serial]
+    #[test]
+    fn test_nvrc_settings_accept_azure_gpus_shims() {
+        setup_minimal_env();
+        set_arch_var("SHIMS", "qemu openvmm-azure-gpus-runtime-rs clh-azure-gpus");
+        std::env::set_var("NVRC_ENABLE_DCGM", "clh-azure-gpus");
+        std::env::set_var("NVRC_ENABLE_IMEX", "openvmm-azure-gpus-runtime-rs");
+
+        let result = Config::from_env().unwrap().validate_nvrc_settings();
+        cleanup_env_vars();
+        result.unwrap();
     }
 
     #[serial]
