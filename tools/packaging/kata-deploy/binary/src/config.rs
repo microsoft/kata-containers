@@ -703,10 +703,11 @@ impl Config {
 
     /// Installation-only: a rejected NVRC setting must not prevent cleanup.
     pub fn validate_nvrc_settings(&self) -> Result<()> {
-        // Only the NVIDIA GPU images carry DCGM and IMEX, and an NVRC to start
-        // them. Do not require membership in shims_for_arch: the chart lists
-        // every enabled shim, including ones for other architectures. Variants
-        // take their shim's setting, so a variant name would be ignored.
+        // Only the NVIDIA GPU images, including the azure-gpus ones, carry DCGM
+        // and IMEX, and an NVRC to start them. Do not require membership in
+        // shims_for_arch: the chart lists every enabled shim, including ones
+        // for other architectures. Variants take their shim's setting, so a
+        // variant name would be ignored.
         for (var, what, shims) in [
             ("NVRC_ENABLE_DCGM", "DCGM", &self.nvrc_enable_dcgm),
             ("NVRC_ENABLE_IMEX", "IMEX", &self.nvrc_enable_imex),
@@ -724,7 +725,7 @@ impl Config {
                         what
                     ));
                 }
-                if !shim.contains("nvidia-gpu") {
+                if !shim.contains("nvidia-gpu") && !shim.contains("azure-gpus") {
                     return Err(anyhow::anyhow!(
                         "{} references '{}', which is not an NVIDIA GPU shim. \
                          {} only runs in the NVIDIA GPU guest images.",
@@ -1798,6 +1799,19 @@ mod tests {
 
         assert!(imex.unwrap_err().to_string().contains("a debug variant"));
         assert!(dcgm.unwrap_err().to_string().contains("a devkit variant"));
+    }
+
+    #[serial]
+    #[test]
+    fn test_nvrc_settings_accept_azure_gpus_shims() {
+        setup_minimal_env();
+        set_arch_var("SHIMS", "qemu openvmm-azure-gpus-runtime-rs clh-azure-gpus");
+        std::env::set_var("NVRC_ENABLE_DCGM", "clh-azure-gpus");
+        std::env::set_var("NVRC_ENABLE_IMEX", "openvmm-azure-gpus-runtime-rs");
+
+        let result = Config::from_env().unwrap().validate_nvrc_settings();
+        cleanup_env_vars();
+        result.unwrap();
     }
 
     #[serial]
