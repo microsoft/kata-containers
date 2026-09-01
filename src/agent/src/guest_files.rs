@@ -23,7 +23,7 @@ use oci_spec::runtime::Spec;
 
 use crate::network::KATA_GUEST_SANDBOX_DNS_FILE;
 
-const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
+pub(crate) const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
 const HOSTS_FILE: &str = "hosts";
 const HOSTNAME_FILE: &str = "hostname";
 const EMPTY_FILES_DIR: &str = "empty-files";
