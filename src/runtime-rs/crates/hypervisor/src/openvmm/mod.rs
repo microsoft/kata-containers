@@ -46,7 +46,9 @@ use crate::{DeviceType, Hypervisor, MemoryConfig, RestoreVmRequest, VcpuThreadId
 // distinct device number, so the guest-visible path is "DD/00". Device 0 (00.0)
 // is intentionally left unused so the layout does not depend on whether the root
 // complex reserves it. Cold-plug devices use fixed device numbers 1..=8; block
-// hotplug ports use device numbers 9..=31 (hp0..hp22).
+// hotplug ports use device numbers 9..=31 (hp0..hp22). VFIO cold-plug ports
+// share devices 9..=24 at function 1, after the corresponding function-zero
+// block ports make those multifunction devices discoverable.
 pub(crate) const OPENVMM_ROOTFS_PCI_DEVICE: u8 = 1;
 pub(crate) const OPENVMM_SHAREFS_PCI_DEVICE: u8 = 2;
 pub(crate) const OPENVMM_VSOCK_PCI_DEVICE: u8 = 3;
@@ -56,6 +58,10 @@ pub(crate) const OPENVMM_CONSOLE_PCI_DEVICE: u8 = 8;
 pub(crate) const OPENVMM_BLOCK_HOTPLUG_FIRST_DEVICE: u8 = 9;
 pub(crate) const OPENVMM_BLOCK_HOTPLUG_PORT_PREFIX: &str = "hp";
 pub(crate) const OPENVMM_BLOCK_HOTPLUG_PORT_COUNT: u8 = 23;
+pub(crate) const OPENVMM_VFIO_COLDPLUG_FIRST_DEVICE: u8 = 9;
+pub(crate) const OPENVMM_VFIO_COLDPLUG_FUNCTION: u8 = 1;
+pub(crate) const OPENVMM_VFIO_COLDPLUG_PORT_PREFIX: &str = "vfio";
+pub(crate) const OPENVMM_VFIO_COLDPLUG_PORT_COUNT: u8 = 16;
 
 /// The OpenVMM hypervisor struct, wrapping inner state behind a lock.
 pub struct OpenVmm {

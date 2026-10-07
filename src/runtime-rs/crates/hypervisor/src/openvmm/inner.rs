@@ -107,11 +107,14 @@ impl OpenVmmInner {
         let flags = if self.hypervisor_config().security_info.confidential_guest
             || self.hypervisor_config().shared_fs.shared_fs.is_none()
         {
-            CapabilityBits::BlockDeviceSupport | CapabilityBits::BlockDeviceDiscardSupport
+            CapabilityBits::BlockDeviceSupport
+                | CapabilityBits::BlockDeviceDiscardSupport
+                | CapabilityBits::VfioPlacementSupport
         } else {
             CapabilityBits::BlockDeviceSupport
                 | CapabilityBits::BlockDeviceDiscardSupport
                 | CapabilityBits::FsSharingSupport
+                | CapabilityBits::VfioPlacementSupport
         };
         caps.set(flags);
         Ok(caps)
