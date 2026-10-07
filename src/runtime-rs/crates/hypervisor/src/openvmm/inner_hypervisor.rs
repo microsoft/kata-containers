@@ -22,11 +22,12 @@ use super::vmm_instance::OPENVMM_READY_TIMEOUT;
 use super::vmservice;
 use super::{
     OPENVMM_BLOCK_HOTPLUG_FIRST_DEVICE, OPENVMM_BLOCK_HOTPLUG_PORT_COUNT,
-    OPENVMM_BLOCK_HOTPLUG_PORT_PREFIX, OPENVMM_CONSOLE_PCI_DEVICE, OPENVMM_NET_PCI_FIRST_DEVICE, OPENVMM_NET_PCI_MAX_COUNT,
-    OPENVMM_ROOTFS_PCI_DEVICE, OPENVMM_SHAREFS_PCI_DEVICE, OPENVMM_VFIO_COLDPLUG_DEVICE_COUNT,
-    OPENVMM_VFIO_COLDPLUG_FIRST_DEVICE, OPENVMM_VFIO_COLDPLUG_FUNCTION,
-    OPENVMM_VFIO_COLDPLUG_PORT_COUNT, OPENVMM_VFIO_COLDPLUG_PORT_COUNT_WITH_COHERENT_GPU,
-    OPENVMM_VFIO_COLDPLUG_PORT_PREFIX, OPENVMM_VSOCK_PCI_DEVICE,
+    OPENVMM_BLOCK_HOTPLUG_PORT_PREFIX, OPENVMM_CONSOLE_PCI_FUNCTION, OPENVMM_NET_PCI_FIRST_DEVICE,
+    OPENVMM_NET_PCI_MAX_COUNT, OPENVMM_ROOTFS_PCI_DEVICE, OPENVMM_SHAREFS_PCI_DEVICE,
+    OPENVMM_VFIO_COLDPLUG_DEVICE_COUNT, OPENVMM_VFIO_COLDPLUG_FIRST_DEVICE,
+    OPENVMM_VFIO_COLDPLUG_FUNCTION, OPENVMM_VFIO_COLDPLUG_PORT_COUNT,
+    OPENVMM_VFIO_COLDPLUG_PORT_COUNT_WITH_COHERENT_GPU, OPENVMM_VFIO_COLDPLUG_PORT_PREFIX,
+    OPENVMM_VSOCK_PCI_DEVICE,
 };
 use crate::device::driver::vfio_device::{DeviceAddress, VfioDeviceModern};
 use crate::device::pci_path::{PciPath, PciSlot};
@@ -166,10 +167,6 @@ fn build_kernel_cmdline(
     params.to_string()
 }
 
-fn adapt_cmdline_for_rpc(cmdline: String) -> String {
-    cmdline.replace("console=hvc0", "console=ttyS0")
-}
-
 /// VMBus and the Hyper-V enlightenments need a synthetic interrupt controller,
 /// which MSHV always provides and KVM only provides on x86_64.
 fn host_has_synic() -> bool {
@@ -260,6 +257,8 @@ fn agent_vsock_pcie_port(socket_path: &str) -> vmservice::PciePort {
     )
 }
 
+/// Build a virtio-console-pci endpoint (guest hvc0) relayed over a Unix socket
+/// that OpenVMM listens on.
 fn console_device_kind(socket_path: String) -> vmservice::PcieDeviceKind {
     virtio_pcie_device(vmservice::virtio_device::Kind::Console(
         vmservice::VirtioConsole {
@@ -275,6 +274,15 @@ fn console_device_kind(socket_path: String) -> vmservice::PcieDeviceKind {
             }),
             ..Default::default()
         },
+    ))
+}
+
+fn console_pcie_port(socket_path: &str) -> Result<vmservice::PciePort> {
+    Ok(make_pcie_port(
+        "console",
+        PciSlot::new(OPENVMM_VSOCK_PCI_DEVICE, OPENVMM_CONSOLE_PCI_FUNCTION)?,
+        false,
+        Some(console_device_kind(socket_path.to_string())),
     ))
 }
 
@@ -758,13 +766,12 @@ impl OpenVmmInner {
         let cmdline = if use_snp_igvm {
             String::new()
         } else {
-            let cmdline = build_kernel_cmdline(
+            build_kernel_cmdline(
                 self.config.debug_info.enable_debug,
                 &self.config.boot_info.kernel_params,
                 &self.config.boot_info.kernel_verity_params,
                 &self.config.boot_info.rootfs_type,
-            )?;
-            adapt_cmdline_for_rpc(cmdline)
+            )?
         };
 
         info!(sl!(), "openvmm: kernel={}", self.config.boot_info.kernel);
@@ -992,11 +999,9 @@ impl OpenVmmInner {
         }
 
         let ttrpc_socket_path = format!("{}/openvmm.sock", self.run_dir);
-        let serial_socket_path = format!("{}/serial.sock", self.run_dir);
         let _ = std::fs::remove_file(&vsock_socket_path);
         let _ = std::fs::remove_file(&console_socket_path);
         let _ = std::fs::remove_file(&ttrpc_socket_path);
-        let _ = std::fs::remove_file(&serial_socket_path);
 
         // virtio-vsock-pci carries the Kata agent channel (replacing the
         // Hyper-V socket). OpenVMM binds a listener at this UDS and relays it to
@@ -1004,14 +1009,9 @@ impl OpenVmmInner {
         // the hybrid-vsock "hvsock://" scheme (see get_agent_socket).
         root_ports
             .push(agent_vsock_port.unwrap_or_else(|| agent_vsock_pcie_port(&vsock_socket_path)));
-
-        if use_snp_igvm && self.config.debug_info.enable_debug {
-            root_ports.push(make_pcie_port(
-                "console",
-                PciSlot::new(OPENVMM_CONSOLE_PCI_DEVICE, 0)?,
-                false,
-                Some(console_device_kind(console_socket_path)),
-            ));
+        // SNP guests only get a console when hypervisor debugging is enabled.
+        if !use_snp_igvm || self.config.debug_info.enable_debug {
+            root_ports.push(console_pcie_port(&console_socket_path)?);
         }
 
         // Pre-declare hotplug-capable ports (hp0..), populated for cold-plugged
@@ -1129,19 +1129,6 @@ impl OpenVmmInner {
                 MessageField::none(),
             )
         };
-        let serial_config = if use_snp_igvm {
-            MessageField::none()
-        } else {
-            MessageField::some(vmservice::SerialConfig {
-                ports: vec![vmservice::serial_config::Config {
-                    port: 0,
-                    socket_path: serial_socket_path,
-                    connect: false,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-        };
 
         let with_synic = host_has_synic();
         let request = vmservice::CreateVMRequest {
@@ -1155,7 +1142,6 @@ impl OpenVmmInner {
                 disable_hv: !with_synic,
                 iommufds,
                 pcie: MessageField::some(pcie),
-                serial_config,
                 BootConfig: Some(boot_config),
                 isolation_config,
                 ..Default::default()
@@ -1177,6 +1163,14 @@ impl OpenVmmInner {
                 )
                 .await
                 .context("failed to launch standalone OpenVMM")?;
+
+            // Attach while the VM is still paused so no boot output is lost.
+            if self.config.debug_info.enable_debug {
+                self.vmm_instance
+                    .start_console_logger(&console_socket_path)
+                    .await
+                    .context("failed to attach to the OpenVMM console")?;
+            }
 
             info!(sl!(), "openvmm: resuming VM");
             self.vmm_instance
@@ -1323,10 +1317,10 @@ mod tests {
 
         assert_eq!(plan.assignments[0].host_bdf, "0000:01:00.0");
         assert_eq!(plan.assignments[0].port_name, "vfio0");
-        assert_eq!(plan.assignments[0].pci_path.to_string(), "09.1/00");
+        assert_eq!(plan.assignments[0].pci_path.to_string(), "08.1/00");
         assert_eq!(plan.assignments[1].host_bdf, "0000:02:00.0");
         assert_eq!(plan.assignments[1].port_name, "vfio1");
-        assert_eq!(plan.devices[0].primary_pci_path.to_string(), "0a.1/00");
+        assert_eq!(plan.devices[0].primary_pci_path.to_string(), "09.1/00");
     }
 
     #[test]
@@ -1369,13 +1363,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(plan.assignments[0].port_name, "vfio0");
-        assert_eq!(plan.assignments[0].pci_path.to_string(), "09.1/00");
+        assert_eq!(plan.assignments[0].pci_path.to_string(), "08.1/00");
         assert_eq!(plan.assignments[1].port_name, "gpu0");
         assert_eq!(plan.assignments[1].pci_path.to_string(), "80/00/00");
         assert_eq!(
             plan.devices[0].device_options,
             [
-                "0000:01:00.0=09.1/00".to_string(),
+                "0000:01:00.0=08.1/00".to_string(),
                 "0000:02:00.0=80/00/00".to_string(),
             ]
         );
@@ -1479,7 +1473,7 @@ mod tests {
         assert_eq!(plan.rc0_port_count, OPENVMM_VFIO_COLDPLUG_PORT_COUNT);
         assert_eq!(
             plan.assignments.last().unwrap().pci_path.to_string(),
-            "18.2/00"
+            "17.2/00"
         );
 
         let mut overfull = full;
@@ -1509,14 +1503,14 @@ mod tests {
 
         assert_eq!(plan.assignments.len(), 2);
         assert_eq!(plan.assignments[0].port_name, "vfio0");
-        assert_eq!(plan.assignments[0].pci_path.to_string(), "09.1/00");
+        assert_eq!(plan.assignments[0].pci_path.to_string(), "08.1/00");
         assert_eq!(plan.assignments[1].port_name, "vfio1");
-        assert_eq!(plan.assignments[1].pci_path.to_string(), "0a.1/00");
+        assert_eq!(plan.assignments[1].pci_path.to_string(), "09.1/00");
         assert_eq!(
             plan.devices[0].primary_pci_path,
             plan.devices[1].primary_pci_path
         );
-        assert_eq!(plan.devices[0].primary_pci_path.to_string(), "0a.1/00");
+        assert_eq!(plan.devices[0].primary_pci_path.to_string(), "09.1/00");
         assert!(pending_vfio_device("", &[]).is_err());
     }
 
@@ -1557,8 +1551,8 @@ mod tests {
         assert_eq!(
             plan.devices[0].device_options,
             [
-                "0000:02:00.0=09.1/00".to_string(),
-                "0000:03:00.0=0a.1/00".to_string(),
+                "0000:02:00.0=08.1/00".to_string(),
+                "0000:03:00.0=09.1/00".to_string(),
             ]
         );
     }
@@ -1588,6 +1582,37 @@ mod tests {
             panic!("aarch64 guests must use GICv2m");
         };
         assert_eq!(v2m.spi_count, Some(OPENVMM_GIC_V2M_SPI_COUNT));
+    }
+
+    #[test]
+    fn console_shares_the_vsock_device_at_function_one() {
+        let port = console_pcie_port("/run/kata/test/console.sock").unwrap();
+        assert_eq!(port.name, "console");
+        assert!(!port.hotplug);
+        assert_eq!(
+            port.devfn,
+            Some(
+                u32::from(OPENVMM_VSOCK_PCI_DEVICE) << 3 | u32::from(OPENVMM_CONSOLE_PCI_FUNCTION)
+            )
+        );
+        let attachment = port.attached.as_ref().unwrap();
+        let vmservice::pcie_attachment::Kind::Device(device) = attachment.kind.as_ref().unwrap()
+        else {
+            panic!("console port must contain a device");
+        };
+        let Some(vmservice::pcie_device_kind::Kind::Virtio(virtio)) = device.kind.as_ref() else {
+            panic!("console port must contain a virtio device");
+        };
+        let Some(vmservice::virtio_device::Kind::Console(console)) = virtio.kind.as_ref() else {
+            panic!("console port must contain a virtio-console");
+        };
+        let Some(vmservice::serial_backend::Kind::Relay(relay)) =
+            console.backend.as_ref().unwrap().kind.as_ref()
+        else {
+            panic!("virtio-console must use a socket relay");
+        };
+        assert_eq!(relay.socket_path, "/run/kata/test/console.sock");
+        assert!(!relay.connect);
     }
 
     #[test]
