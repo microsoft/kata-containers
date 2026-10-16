@@ -1912,7 +1912,7 @@ async fn configure_experimental_force_guest_pull(config_file: &Path) -> Result<(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rstest::rstest;
 
@@ -2445,7 +2445,7 @@ mod tests {
     /// A Config with no source of kernel params of its own, so each test can
     /// switch on just the one it is about. dest_dir points at a path with no
     /// installed configuration, which makes the base params come out empty.
-    fn kernel_params_config() -> crate::config::Config {
+    pub(crate) fn kernel_params_config() -> crate::config::Config {
         crate::config::Config {
             node_name: "test".to_string(),
             debug: true,

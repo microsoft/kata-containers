@@ -88,6 +88,22 @@ enum Action {
     InternalPostInstallWait,
 }
 
+impl Action {
+    fn validate_install_config(&self, config: &config::Config) -> Result<()> {
+        match self {
+            Self::Install
+            | Self::InstallStageHostCheck
+            | Self::InstallStageArtifacts
+            | Self::InstallStageCri => config.validate_nvrc_enable_dcgm(),
+            Self::Cleanup
+            | Self::CleanupStageRevertCri
+            | Self::CleanupStageRemoveArtifacts
+            | Self::Reset
+            | Self::InternalPostInstallWait => Ok(()),
+        }
+    }
+}
+
 /// Node label applied to mark a node as kata-capable. Shared across the
 /// install/cleanup label stages so the key stays consistent.
 const KATA_RUNTIME_LABEL: &str = "katacontainers.io/kata-runtime";
@@ -150,6 +166,7 @@ async fn main() -> Result<()> {
     }
 
     let config = config::Config::from_env()?;
+    args.action.validate_install_config(&config)?;
     if matches!(
         args.action,
         Action::InstallStageHostCheck
@@ -1535,6 +1552,25 @@ mod tests {
     use super::*;
     use clap::ValueEnum;
     use rstest::rstest;
+
+    #[rstest]
+    #[case(Action::Install, true)]
+    #[case(Action::InstallStageHostCheck, true)]
+    #[case(Action::InstallStageArtifacts, true)]
+    #[case(Action::InstallStageCri, true)]
+    #[case(Action::Cleanup, false)]
+    #[case(Action::CleanupStageRevertCri, false)]
+    #[case(Action::CleanupStageRemoveArtifacts, false)]
+    #[case(Action::Reset, false)]
+    #[case(Action::InternalPostInstallWait, false)]
+    fn dcgm_validation_only_blocks_install(#[case] action: Action, #[case] rejects: bool) {
+        let mut config = artifacts::install::tests::kernel_params_config();
+        config.nvrc_enable_dcgm = vec!["qemu-nvidia-cpu-runtime-rs".to_string()];
+        assert_eq!(action.validate_install_config(&config).is_err(), rejects);
+
+        config.nvrc_enable_dcgm.clear();
+        assert!(action.validate_install_config(&config).is_ok());
+    }
 
     /// Every staged subcommand name parses into the expected `Action` variant.
     /// Keep this in sync with the `#[clap(name = ...)]` attributes above.
