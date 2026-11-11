@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
 use std::convert::TryInto;
+use std::path::Path;
 use std::string::String;
+use std::thread;
+use std::time::Duration;
 use std::vec;
 
 use super::super::fs::Manager as FsManager;
@@ -25,6 +28,9 @@ use super::common::{CgroupHierarchy, Properties};
 use super::dbus_client::{DBusClient, SystemdInterface};
 use super::subsystem::transformer::Transformer;
 use super::subsystem::{cpu::Cpu, cpuset::CpuSet, memory::Memory, pids::Pids};
+
+const CGROUP_WAIT_RETRIES: u32 = 100;
+const CGROUP_WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Manager {
@@ -56,7 +62,7 @@ impl CgroupManager for Manager {
         Ok(())
     }
 
-    fn set(&self, r: &LinuxResources, _: bool) -> Result<()> {
+    fn set(&self, r: &LinuxResources, update: bool) -> Result<()> {
         let mut properties: Properties = vec![];
 
         let systemd_version = self.dbus_client.get_version()?;
@@ -68,6 +74,9 @@ impl CgroupManager for Manager {
         CpuSet::apply(r, &mut properties, &self.cg_hierarchy, systemd_version_str)?;
 
         self.dbus_client.set_properties(&properties)?;
+
+        self.wait_for_cgroup()?;
+        self.fs_manager.update_device_filter(r, update)?;
 
         Ok(())
     }
@@ -112,6 +121,23 @@ impl CgroupManager for Manager {
 }
 
 impl Manager {
+    // StartTransientUnit returns once the start job is queued, so the unit's
+    // cgroup might not exist yet.
+    fn wait_for_cgroup(&self) -> Result<()> {
+        if !matches!(self.cg_hierarchy, CgroupHierarchy::Unified) {
+            return Ok(());
+        }
+
+        let path = self.fs_manager.get_cgroup_path("")?;
+        for _ in 0..CGROUP_WAIT_RETRIES {
+            if Path::new(&path).exists() {
+                return Ok(());
+            }
+            thread::sleep(CGROUP_WAIT_INTERVAL);
+        }
+        Err(anyhow!("cgroup {} was not created by systemd", path))
+    }
+
     pub fn new(cgroups_path_str: &str) -> Result<Self> {
         let cgroups_path = CgroupsPath::new(cgroups_path_str)?;
         let (parent_slice, unit_name) = cgroups_path.parse()?;

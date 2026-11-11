@@ -12,6 +12,7 @@ use std::any::Any;
 use crate::cgroups_rs as cgroups;
 use cgroups::freezer::FreezerState;
 
+pub mod devices_bpf;
 pub mod fs;
 pub mod mock;
 pub mod notifier;

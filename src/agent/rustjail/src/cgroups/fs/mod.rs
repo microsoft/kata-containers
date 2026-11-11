@@ -19,6 +19,7 @@ use cgroups::{
     DeviceResource, HugePageResource, MaxValue, NetworkPriority,
 };
 
+use crate::cgroups::devices_bpf::DeviceFilter;
 use crate::cgroups::{rule_for_all_devices, Manager as CgroupManager};
 use crate::container::DEFAULT_DEVICES;
 use anyhow::{anyhow, Context, Result};
@@ -72,6 +73,9 @@ pub struct Manager {
     pod_cgroup: Option<cgroups::Cgroup>,
     #[serde(skip)]
     devcg_allowed_all: bool,
+    // Enforces device access on cgroup v2, which has no devices controller.
+    #[serde(skip)]
+    device_filter: Option<Arc<DeviceFilter>>,
 }
 
 // set_resource is used to set reources by cgroup controller.
@@ -145,6 +149,7 @@ impl CgroupManager for Manager {
                 set_devices_resources(&self.cgroup, devices, res, pod_res);
             }
         }
+        self.update_device_filter(r, update)?;
         debug!(
             sl(),
             "Resources after processed, pod_res = {:?}, res = {:?}", pod_res, res
@@ -1168,6 +1173,30 @@ impl Manager {
             }
         }
 
+        // cgroup v2 has no devices controller, so the whitelist above has no
+        // effect there. Enforce the same rules with an eBPF program instead.
+        // The decision is made per container: a container is not granted all
+        // devices just because another container in the pod is.
+        let device_filter =
+            if devcg_info.is_some() && cgroups::hierarchies::is_cgroup2_unified_mode() {
+                let filter = DeviceFilter::new(cgroup_path_under_root(
+                    cgroups::hierarchies::auto().root(),
+                    cpath,
+                ));
+                let devices = spec
+                    .linux()
+                    .as_ref()
+                    .and_then(|linux| linux.resources().as_ref())
+                    .and_then(|resources| resources.devices().as_deref())
+                    .unwrap_or_default();
+                filter
+                    .set_rules(container_device_rules(devices))
+                    .with_context(|| format!("Setup device cgroup BPF filter for {cpath}"))?;
+                Some(Arc::new(filter))
+            } else {
+                None
+            };
+
         Ok(Self {
             paths,
             mounts,
@@ -1178,16 +1207,26 @@ impl Manager {
             devcg_allowed_all: devices_group_info
                 .map(|info| info.allowed_all)
                 .unwrap_or(false),
+            device_filter,
         })
     }
 
     /// Create a cgroupfs manager for systemd cgroup.
-    /// The device cgroup is disabled in systemd cgroup, given that it is
-    /// implemented by eBPF.
+    /// On cgroup v2, device access is enforced with an eBPF program, which is
+    /// attached by `update_device_filter()` once systemd created the cgroup.
     pub fn new_systemd(cpath: &str) -> Result<Self> {
         let (paths, mounts) = Self::get_paths_and_mounts(cpath).context("Get paths and mounts")?;
 
         let cg = new_cgroup(cgroups::hierarchies::auto(), cpath)?;
+
+        let device_filter = if cgroups::hierarchies::is_cgroup2_unified_mode() {
+            Some(Arc::new(DeviceFilter::new(cgroup_path_under_root(
+                cgroups::hierarchies::auto().root(),
+                cpath,
+            ))))
+        } else {
+            None
+        };
 
         Ok(Self {
             paths,
@@ -1196,6 +1235,32 @@ impl Manager {
             pod_cgroup: None,
             cgroup: cg,
             devcg_allowed_all: false,
+            device_filter,
+        })
+    }
+
+    /// Update the cgroup v2 device filter with the device rules of `r`.
+    ///
+    /// When `update` is false, `r` holds the complete resources of the
+    /// container, and missing device rules mean that only the default devices
+    /// are allowed. Otherwise its device rules are added to the existing ones,
+    /// as with the cgroup v1 devices controller.
+    pub fn update_device_filter(&self, r: &LinuxResources, update: bool) -> Result<()> {
+        let Some(filter) = self.device_filter.as_ref() else {
+            return Ok(());
+        };
+        let devices = r.devices().as_deref().unwrap_or_default();
+
+        if update {
+            filter.add_rules(&oci_device_rules(devices))
+        } else {
+            filter.set_rules(container_device_rules(devices))
+        }
+        .with_context(|| {
+            format!(
+                "Update device cgroup BPF filter for {}",
+                filter.cgroup_path().display()
+            )
         })
     }
 
@@ -1326,15 +1391,60 @@ impl Manager {
 
         resources
             .devices()
-            .as_ref()
-            .and_then(|devices| {
-                devices
-                    .iter()
-                    .find(|dev| rule_for_all_devices(dev))
-                    .map(|dev| dev.allow())
-            })
+            .as_deref()
+            .map(allows_all_devices)
             .unwrap_or_default()
     }
+}
+
+/// Check if the first rule for all devices, if any, allows them.
+fn allows_all_devices(devices: &[LinuxDeviceCgroup]) -> bool {
+    devices
+        .iter()
+        .find(|dev| rule_for_all_devices(dev))
+        .map(|dev| dev.allow())
+        .unwrap_or_default()
+}
+
+/// Convert OCI device cgroup rules for the cgroup v2 device filter, skipping
+/// rules for all devices like the cgroup v1 whitelist does. A missing or
+/// negative major or minor number matches any device.
+fn oci_device_rules(devices: &[LinuxDeviceCgroup]) -> Vec<DeviceResource> {
+    devices
+        .iter()
+        .filter(|dev| !rule_for_all_devices(dev))
+        .filter_map(|dev| {
+            let mut res = linux_device_cgroup_to_device_resource(dev)?;
+            res.major = dev.major().filter(|n| *n >= 0).unwrap_or(WILDCARD);
+            res.minor = dev.minor().filter(|n| *n >= 0).unwrap_or(WILDCARD);
+            Some(res)
+        })
+        .collect()
+}
+
+/// Device rules of a container for the cgroup v2 device filter, mirroring
+/// the cgroup v1 whitelist: deny all devices, allow the default devices and
+/// then apply the container's rules. Returns `None` if the container is
+/// allowed to access all devices.
+fn container_device_rules(devices: &[LinuxDeviceCgroup]) -> Option<Vec<DeviceResource>> {
+    if allows_all_devices(devices) {
+        return None;
+    }
+
+    let mut rules = vec![DeviceResource {
+        allow: false,
+        devtype: DeviceType::All,
+        major: WILDCARD,
+        minor: WILDCARD,
+        access: vec![
+            DevicePermissions::Read,
+            DevicePermissions::Write,
+            DevicePermissions::MkNod,
+        ],
+    }];
+    rules.extend(default_allowed_devices());
+    rules.extend(oci_device_rules(devices));
+    Some(rules)
 }
 
 /// Generate a list for allowed devices including `DEFAULT_DEVICES` and
@@ -1437,6 +1547,7 @@ mod tests {
     use test_utils::skip_if_not_root;
 
     use super::{cgroup_path_under_root, default_allowed_devices, load_cgroup};
+    use crate::cgroups::devices_bpf::DeviceFilter;
     use crate::cgroups::fs::{
         get_throttled_time, line_to_vec, lines_to_map, Manager, DEFAULT_ALLOWED_DEVICES, WILDCARD,
     };
@@ -1463,6 +1574,7 @@ mod tests {
             cgroup: load_cgroup(cgroups::hierarchies::auto(), "/"),
             pod_cgroup: None,
             devcg_allowed_all: false,
+            device_filter: None,
         };
 
         assert_eq!(
@@ -1473,6 +1585,76 @@ mod tests {
             manager.cgroup_path_with_subcgroup("/"),
             "/docker.slice/docker-containers.slice/container"
         );
+    }
+
+    #[test]
+    fn test_update_device_filter_without_device_rules() {
+        skip_if_not_root!();
+        if !cgroups::hierarchies::is_cgroup2_unified_mode() {
+            println!("INFO: Skipping the test as cgroup v2 is not used");
+            return;
+        }
+
+        let path = PathBuf::from(format!(
+            "/sys/fs/cgroup/kata-agent-fs-device-filter-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        scopeguard::defer! {
+            let _ = std::fs::remove_dir(&path);
+        }
+
+        let manager = Manager {
+            paths: HashMap::new(),
+            mounts: HashMap::new(),
+            cpath: String::new(),
+            cgroup: load_cgroup(cgroups::hierarchies::auto(), "/"),
+            pod_cgroup: None,
+            devcg_allowed_all: false,
+            device_filter: Some(Arc::new(DeviceFilter::new(&path))),
+        };
+
+        let can_open = |dev: &str| -> bool {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "echo $$ > {}/cgroup.procs && exec 3< {}",
+                    path.display(),
+                    dev
+                ))
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // The shims strip the device rules, as on the systemd cgroup path.
+        let no_devices = LinuxResourcesBuilder::default().build().unwrap();
+        assert!(no_devices.devices().is_none());
+
+        // An update without device rules changes nothing.
+        manager.update_device_filter(&no_devices, true).unwrap();
+        assert!(can_open("/dev/zero"));
+
+        // Complete resources without device rules allow the default devices only.
+        manager.update_device_filter(&no_devices, false).unwrap();
+        assert!(can_open("/dev/zero"));
+        assert!(!can_open("/dev/kmsg"));
+
+        let kmsg = LinuxDeviceCgroupBuilder::default()
+            .allow(true)
+            .typ(LinuxDeviceType::C)
+            .major(1)
+            .minor(11)
+            .access("r")
+            .build()
+            .unwrap();
+        let resources = LinuxResourcesBuilder::default()
+            .devices(vec![kmsg])
+            .build()
+            .unwrap();
+        manager.update_device_filter(&resources, true).unwrap();
+        assert!(can_open("/dev/kmsg"));
     }
 
     #[test]
