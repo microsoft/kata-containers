@@ -1116,7 +1116,7 @@ mod snapshot_manifest_tests {
     }
 
     #[test]
-    fn restore_manifest_supports_v1_identities_and_rejects_unknown_versions() {
+    fn restore_manifest_supports_v1_and_v2_identities_and_rejects_unknown_versions() {
         let snapshot = tempfile::tempdir().unwrap();
         let mut manifest = write_restore_fixture(snapshot.path());
         manifest
@@ -1139,7 +1139,7 @@ mod snapshot_manifest_tests {
                 let loaded = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION);
                 assert_eq!(
                     loaded.is_ok(),
-                    live_version == 1 && completed_version == 1,
+                    matches!(live_version, 1 | 2) && matches!(completed_version, 1 | 2),
                     "live {live_version}, completed {completed_version}"
                 );
                 if let Ok(loaded) = loaded {

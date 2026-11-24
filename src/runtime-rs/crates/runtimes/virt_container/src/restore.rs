@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use tokio::sync::{Mutex, MutexGuard};
 
-pub(crate) const OCI_IDENTITY_VERSION: u32 = 1;
+pub(crate) const OCI_IDENTITY_VERSION: u32 = 2;
 
 pub(crate) fn supported_oci_identity_version(version: u32) -> bool {
-    version == 1
+    matches!(version, 1 | 2)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -599,7 +599,9 @@ struct CanonicalProcess<'a> {
     rlimits: &'a Option<Vec<oci::PosixRlimit>>,
     no_new_privileges: Option<bool>,
     apparmor_profile: &'a Option<String>,
-    oom_score_adj: Option<i32>,
+    // Outer None omits the v2 field; Some(None) preserves v1's JSON null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oom_score_adj: Option<Option<i32>>,
     selinux_label: &'a Option<String>,
     io_priority: &'a Option<oci::LinuxIOPriority>,
     scheduler: &'a Option<oci::Scheduler>,
@@ -697,7 +699,7 @@ fn canonical_environment(
         .transpose()
 }
 
-fn canonical_process(process: &oci::Process) -> Result<CanonicalProcess<'_>> {
+fn canonical_process(process: &oci::Process, version: u32) -> Result<CanonicalProcess<'_>> {
     Ok(CanonicalProcess {
         terminal: process.terminal(),
         console_size: process.console_size(),
@@ -710,7 +712,7 @@ fn canonical_process(process: &oci::Process) -> Result<CanonicalProcess<'_>> {
         rlimits: process.rlimits(),
         no_new_privileges: process.no_new_privileges(),
         apparmor_profile: process.apparmor_profile(),
-        oom_score_adj: process.oom_score_adj(),
+        oom_score_adj: (version == 1).then(|| process.oom_score_adj()),
         selinux_label: process.selinux_label(),
         io_priority: process.io_priority(),
         scheduler: process.scheduler(),
@@ -808,7 +810,11 @@ fn canonical_oci_projection(spec: &oci::Spec, version: u32) -> Result<CanonicalO
     Ok(CanonicalOciIdentity {
         version,
         oci_version: spec.version(),
-        process: spec.process().as_ref().map(canonical_process).transpose()?,
+        process: spec
+            .process()
+            .as_ref()
+            .map(|process| canonical_process(process, version))
+            .transpose()?,
         root_readonly: spec.root().as_ref().and_then(|root| root.readonly()),
         mounts,
         linux,
@@ -1172,11 +1178,27 @@ mod tests {
     }
 
     #[test]
+    fn v2_omits_oom_score_for_all_scores() {
+        let mut spec = identity_spec("/rootfs", "/config", &["true"]);
+        let expected = canonical_oci_identity(&spec).unwrap();
+        for score in [None, Some(-1000), Some(0), Some(996), Some(998), Some(1000)] {
+            spec.process_mut()
+                .as_mut()
+                .unwrap()
+                .set_oom_score_adj(score);
+            assert_eq!(canonical_oci_identity(&spec).unwrap(), expected);
+            let projection =
+                serde_json::to_value(canonical_oci_projection(&spec, 2).unwrap()).unwrap();
+            assert!(projection["process"].get("oomScoreAdj").is_none());
+            assert_eq!(spec.process().as_ref().unwrap().oom_score_adj(), score);
+        }
+        assert!(canonical_oci_identity_version(&spec, 0).is_err());
+        assert!(canonical_oci_identity_version(&spec, 3).is_err());
+    }
+
+    #[test]
     fn v1_preserves_legacy_golden_hashes_and_null_oom_score() {
         let mut spec = identity_spec("/rootfs", "/config", &["true"]);
-        for version in [0, 2, 3] {
-            assert!(canonical_oci_identity_version(&spec, version).is_err());
-        }
         assert_eq!(
             canonical_oci_identity_version(&spec, 1).unwrap(),
             "sha256:5683a62987e8d473cb230972adeecd238d94a58c5b2b91c1dcafacad4b042054"
@@ -1204,110 +1226,117 @@ mod tests {
 
     #[tokio::test]
     async fn live_and_completed_matching_uses_each_slots_identity_version() {
-        let version = 1;
-        let mut source = identity_spec("/rootfs", "/config", &["sleep", "10"]);
-        source
-            .process_mut()
-            .as_mut()
-            .unwrap()
-            .set_oom_score_adj(Some(996));
-        let saved = RestoreIdentity {
-            oci_identity_version: version,
-            oci_identity_sha256: canonical_oci_identity_version(&source, version).unwrap(),
-        };
-        let context = RestoreContext::new("target");
-        context
-            .begin(
-                "source",
-                vec![
-                    live_slot("POD", "source-pause", "pause"),
-                    RestoreLiveSlot {
-                        cri_name: "app".to_string(),
-                        guest_id: guest("source-app"),
-                        identity: saved.clone(),
-                        node_local_mounts: Vec::new(),
-                    },
-                ],
-                vec![RestoreCompletedSlot {
-                    cri_name: "setup".to_string(),
-                    exit_code: 17,
-                    identity: saved.clone(),
-                }],
-            )
-            .await
-            .unwrap();
-        context.prepared_paused().await.unwrap();
-        context
-            .classify_create(&host("target"), "POD", true, &identity("pause"))
-            .await
-            .unwrap();
-        context.begin_activation(&host("target")).await.unwrap();
-        context.activate().await.unwrap();
-
-        let persisted = context.persist_state().await;
-        let context = RestoreContext::from_persist("target", Some(persisted)).unwrap();
-        let completed = context.completed_containers().await;
-        assert_eq!(completed[0].oci_identity_version, version);
-        assert_eq!(completed[0].oci_identity_sha256, saved.oci_identity_sha256);
-
-        for name in ["app", "setup"] {
-            for (path, value) in [
-                ("/process/args/1", serde_json::json!("20")),
-                ("/process/env/0", serde_json::json!("A=C")),
-                ("/process/user/uid", serde_json::json!(1000)),
-                ("/linux/resources/memory/limit", serde_json::json!(2097152)),
-            ] {
-                let mut changed = serde_json::to_value(&source).unwrap();
-                *changed.pointer_mut(path).unwrap() = value;
-                let changed = serde_json::from_value(changed).unwrap();
-                let incoming = context.identity_for_create(name, &changed).await.unwrap();
-                assert!(
-                    context
-                        .classify_create(&host(name), name, false, &incoming)
-                        .await
-                        .is_err(),
-                    "version {}, slot {}, change {}",
-                    version,
-                    name,
-                    path
-                );
-            }
-            let mut changed = source.clone();
-            changed
+        for version in [1, 2] {
+            let mut source = identity_spec("/rootfs", "/config", &["sleep", "10"]);
+            source
                 .process_mut()
                 .as_mut()
                 .unwrap()
-                .set_oom_score_adj(Some(998));
-            let incoming = context.identity_for_create(name, &changed).await.unwrap();
-            assert!(context
-                .classify_create(&host(name), name, false, &incoming)
-                .await
-                .is_err());
-            let incoming = context.identity_for_create(name, &source).await.unwrap();
-            assert_eq!(incoming, saved);
-            let expected = if name == "app" {
-                RestoreCreateAction::AdoptLive {
-                    guest_id: guest("source-app"),
-                    is_pause: false,
-                }
-            } else {
-                RestoreCreateAction::SyntheticCompleted { exit_code: 17 }
+                .set_oom_score_adj(Some(996));
+            let saved = RestoreIdentity {
+                oci_identity_version: version,
+                oci_identity_sha256: canonical_oci_identity_version(&source, version).unwrap(),
             };
-            assert_eq!(
-                context
+            let context = RestoreContext::new("target");
+            context
+                .begin(
+                    "source",
+                    vec![
+                        live_slot("POD", "source-pause", "pause"),
+                        RestoreLiveSlot {
+                            cri_name: "app".to_string(),
+                            guest_id: guest("source-app"),
+                            identity: saved.clone(),
+                            node_local_mounts: Vec::new(),
+                        },
+                    ],
+                    vec![RestoreCompletedSlot {
+                        cri_name: "setup".to_string(),
+                        exit_code: 17,
+                        identity: saved.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+            context.prepared_paused().await.unwrap();
+            context
+                .classify_create(&host("target"), "POD", true, &identity("pause"))
+                .await
+                .unwrap();
+            context.begin_activation(&host("target")).await.unwrap();
+            context.activate().await.unwrap();
+
+            let context =
+                RestoreContext::from_persist("target", Some(context.persist_state().await))
+                    .unwrap();
+            let completed = context.completed_containers().await;
+            assert_eq!(completed[0].oci_identity_version, version);
+            assert_eq!(completed[0].oci_identity_sha256, saved.oci_identity_sha256);
+
+            for name in ["app", "setup"] {
+                for (path, value) in [
+                    ("/process/args/1", serde_json::json!("20")),
+                    ("/process/env/0", serde_json::json!("A=C")),
+                    ("/process/user/uid", serde_json::json!(1000)),
+                    ("/linux/resources/memory/limit", serde_json::json!(2097152)),
+                ] {
+                    let mut changed = serde_json::to_value(&source).unwrap();
+                    *changed.pointer_mut(path).unwrap() = value;
+                    let changed = serde_json::from_value(changed).unwrap();
+                    let incoming = context.identity_for_create(name, &changed).await.unwrap();
+                    assert!(
+                        context
+                            .classify_create(&host(name), name, false, &incoming)
+                            .await
+                            .is_err(),
+                        "version {}, slot {}, change {}",
+                        version,
+                        name,
+                        path
+                    );
+                }
+                let mut changed = source.clone();
+                changed
+                    .process_mut()
+                    .as_mut()
+                    .unwrap()
+                    .set_oom_score_adj(Some(998));
+                let incoming = context.identity_for_create(name, &changed).await.unwrap();
+                let result = context
                     .classify_create(&host(name), name, false, &incoming)
-                    .await
-                    .unwrap(),
-                expected
-            );
+                    .await;
+                if version == 1 {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result.is_ok());
+                }
+                let incoming = context.identity_for_create(name, &source).await.unwrap();
+                assert_eq!(incoming, saved);
+                let expected = if name == "app" {
+                    RestoreCreateAction::AdoptLive {
+                        guest_id: guest("source-app"),
+                        is_pause: false,
+                    }
+                } else {
+                    RestoreCreateAction::SyntheticCompleted { exit_code: 17 }
+                };
+                assert_eq!(
+                    context
+                        .classify_create(&host(name), name, false, &incoming)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+            // Claims and synthetic completion must not relabel a carried-forward hash.
+            context.take_synthetic_exit_code(&host("setup")).await;
+            let restored =
+                RestoreContext::from_persist("target", Some(context.persist_state().await))
+                    .unwrap();
+            let completed = restored.completed_containers().await;
+            assert_eq!(completed[0].oci_identity_version, version);
+            assert_eq!(completed[0].oci_identity_sha256, saved.oci_identity_sha256);
         }
-        // Claims and synthetic completion must not relabel a carried-forward hash.
-        context.take_synthetic_exit_code(&host("setup")).await;
-        let persisted = context.persist_state().await;
-        let restored = RestoreContext::from_persist("target", Some(persisted)).unwrap();
-        let completed = restored.completed_containers().await;
-        assert_eq!(completed[0].oci_identity_version, version);
-        assert_eq!(completed[0].oci_identity_sha256, saved.oci_identity_sha256);
     }
 
     #[tokio::test]
@@ -1335,7 +1364,7 @@ mod tests {
                     .get_mut("setup")
                     .unwrap()
                     .identity
-                    .oci_identity_version = 2;
+                    .oci_identity_version = 3;
             } else {
                 persisted
                     .state
@@ -1343,7 +1372,7 @@ mod tests {
                     .get_mut("POD")
                     .unwrap()
                     .identity
-                    .oci_identity_version = 2;
+                    .oci_identity_version = 3;
             }
             assert!(RestoreContext::from_persist("target", Some(persisted)).is_err());
         }
