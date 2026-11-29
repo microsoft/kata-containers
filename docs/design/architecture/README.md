@@ -286,6 +286,44 @@ supervisor for managing the containers and the [workload](#workload)
 running within those containers. Only a single agent process is run
 for each VM created.
 
+### Guest device hardening
+
+The agent restricts every container init and exec process, including privileged
+containers, to these capabilities:
+`AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`,
+`NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`.
+Other requested capabilities are removed from all five capability sets and
+logged. Exec requests cannot restore them.
+
+Containers must use a private mount namespace. The container root filesystem
+and volume mounts, including nested mounts, are made `nodev`; sysfs mounts and
+bind mounts sourced from sysfs are also made read-only. These restrictions are
+applied after caller-supplied mount options and require guest kernel support
+for `mount_setattr`. Failure to apply them prevents container creation.
+The device-enabled exceptions are a private `tmpfs` at `/dev`, a `devpts`
+mount at `/dev/pts`, and vetted character devices created by the agent.
+Bind-mounting a guest `/dev` directory is rejected.
+
+Raw block devices and device-DAX character devices cannot be supplied through
+the OCI device list. Device identity, rather than the requested device-node
+name, is used to reject device-DAX aliases. Pmem storage requests must specify
+an effectively read-only mount, including when reusing shared storage.
+Read-only filesystem DAX is distinct from device-DAX and is not disabled by
+these checks.
+
+!!! warning "Compatibility and security boundaries"
+    Workloads requiring additional capabilities, writable sysfs, raw block
+    devices, or a shared guest `/dev` will no longer work, even when privileged.
+    There is currently no compatibility opt-out. Both runtimes use these
+    guest-side protections.
+
+    These checks trust the guest kernel, the agent, and guest hooks. They do
+    not revoke device descriptors or writable mappings supplied by a trusted
+    guest process, and do not protect against a compromised guest kernel.
+    They do not re-enable the currently disabled pmem/DAX guest-rootfs paths.
+    Re-enabling those paths requires validation on the actual guest kernel,
+    including tests of device aliases, nested mounts, and hotplug.
+
 ### Agent communications protocol
 
 The agent communicates with the other Kata components (primarily the
