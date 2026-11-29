@@ -11,11 +11,13 @@ use nix::fcntl::{self, OFlag};
 use nix::mount;
 use nix::mount::{MntFlags, MsFlags};
 use nix::sys::stat::{self, Mode, SFlag};
+use nix::sys::statfs::{statfs, SYSFS_MAGIC};
 use nix::unistd::{self, Gid, Uid};
 use nix::NixPath;
 use oci::{LinuxDevice, Mount, Process, Spec};
 use oci_spec::runtime as oci;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
 use std::os::unix;
@@ -202,6 +204,75 @@ pub fn umount2<P: ?Sized + NixPath>(
     Ok(())
 }
 
+// A recursive bind remount does not set nodev on child mounts. mount_setattr
+// changes only the requested attributes and preserves all other mount flags.
+fn apply_mount_tree_attributes(path: &Path, readonly: bool) -> Result<()> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    let attrs = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_NODEV | if readonly { libc::MOUNT_ATTR_RDONLY } else { 0 },
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: path and attrs remain valid for the duration of the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_RECURSIVE,
+            &attrs,
+            std::mem::size_of::<libc::mount_attr>(),
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("hardening mount tree {}", path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn harden_mount_tree(path: &Path, readonly: bool) -> Result<()> {
+    apply_mount_tree_attributes(path, readonly)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HARDENED_MOUNTS: std::cell::RefCell<Vec<(PathBuf, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn harden_mount_tree(path: &Path, readonly: bool) -> Result<()> {
+    HARDENED_MOUNTS.with(|calls| calls.borrow_mut().push((path.to_path_buf(), readonly)));
+    Ok(())
+}
+
+fn validate_container_device(dev: &LinuxDevice, sysfs: &Path) -> Result<()> {
+    if dev.typ() == oci::LinuxDeviceType::B {
+        return Err(anyhow!(
+            "raw block device {} is not permitted in containers",
+            dev.path().display()
+        ));
+    }
+    if dev.typ() == oci::LinuxDeviceType::C {
+        let subsystem = sysfs.join(format!(
+            "dev/char/{}:{}/subsystem",
+            dev.major(),
+            dev.minor()
+        ));
+        let subsystem = fs::canonicalize(&subsystem)
+            .with_context(|| format!("resolve device subsystem {}", subsystem.display()))?;
+        if subsystem.file_name().is_some_and(|name| name == "dax") {
+            return Err(anyhow!(
+                "device-DAX device {} is not permitted in containers",
+                dev.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn init_rootfs(
     cfd_log: RawFd,
     spec: &Spec,
@@ -217,6 +288,9 @@ pub fn init_rootfs(
         .linux()
         .as_ref()
         .ok_or_else(|| anyhow!("Could not get linux configuration from spec"))?;
+    for dev in linux.devices().as_deref().unwrap_or_default() {
+        validate_container_device(dev, Path::new("/sys"))?;
+    }
 
     let mut flags = MsFlags::MS_REC;
     let default_propagation = String::new();
@@ -258,8 +332,8 @@ pub fn init_rootfs(
         MsFlags::MS_BIND | MsFlags::MS_REC,
         None::<&str>,
     )?;
+    harden_mount_tree(Path::new(rootfs), false)?;
 
-    let mut bind_mount_dev = false;
     let default_mnts = vec![];
     for m in spec.mounts().as_ref().unwrap_or(&default_mnts) {
         let (mut flags, pgflags, data) = parse_mount(m);
@@ -282,13 +356,13 @@ pub fn init_rootfs(
 
         let default_typ = String::new();
         let mount_typ = m.typ().as_ref().unwrap_or(&default_typ);
+        if mount_dest == "/dev" && mount_typ != "tmpfs" {
+            return Err(anyhow!("container /dev must be a private tmpfs"));
+        }
         if mount_typ == "cgroup" {
             mount_cgroups(cfd_log, m, rootfs, flags, &data, cpath, mounts)?;
         } else {
             if mount_dest.clone().as_str() == "/dev" {
-                if mount_typ == "bind" {
-                    bind_mount_dev = true;
-                }
                 flags &= !MsFlags::MS_RDONLY;
             }
 
@@ -330,21 +404,30 @@ pub fn init_rootfs(
                 )?;
             }
         }
+        let private_devices = (mount_dest == "/dev" && mount_typ == "tmpfs")
+            || (mount_dest == "/dev/pts" && mount_typ == "devpts");
+        if !private_devices {
+            let readonly = mount_typ == "sysfs"
+                || (mount_typ == "bind"
+                    && statfs(
+                        m.source()
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("missing mount source"))?,
+                    )?
+                    .filesystem_type()
+                        == SYSFS_MAGIC);
+            harden_mount_tree(&scoped_join(rootfs, mount_dest)?, readonly)?;
+        }
     }
 
     let olddir = unistd::getcwd()?;
     unistd::chdir(rootfs)?;
 
-    // in case the /dev directory was binded mount from guest,
-    // then there's no need to create devices nodes and symlinks
-    // in /dev.
     let default_devs = Vec::new();
     let linux_devices = linux.devices().as_ref().unwrap_or(&default_devs);
-    if !bind_mount_dev {
-        default_symlinks()?;
-        create_devices(linux_devices, bind_device)?;
-        ensure_ptmx()?;
-    }
+    default_symlinks()?;
+    create_devices(linux_devices, bind_device)?;
+    ensure_ptmx()?;
 
     unistd::chdir(&olddir)?;
 
@@ -1234,6 +1317,121 @@ mod tests {
     use test_utils::skip_if_not_root;
 
     #[test]
+    #[ignore = "requires CAP_SYS_ADMIN for isolated mount-namespace testing"]
+    fn kernel_enforces_recursive_nodev_and_capability_restrictions() {
+        use crate::capabilities;
+        use nix::sched::{unshare, CloneFlags};
+        use nix::sys::statvfs::{statvfs, FsFlags};
+
+        unshare(CloneFlags::CLONE_NEWNS).unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+        .unwrap();
+        let root = tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID,
+            None::<&str>,
+        )
+        .unwrap();
+        let nested = root.path().join("nested");
+        create_dir(&nested).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &nested,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        for dir in [root.path(), nested.as_path()] {
+            let node = dir.join("null-alias");
+            stat::mknod(
+                &node,
+                SFlag::S_IFCHR,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+                stat::makedev(1, 3),
+            )
+            .unwrap();
+            OpenOptions::new().write(true).open(node).unwrap();
+        }
+        nix::mount::mount(
+            None::<&str>,
+            &nested,
+            None::<&str>,
+            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+
+        apply_mount_tree_attributes(root.path(), false).unwrap();
+        for dir in [root.path(), nested.as_path()] {
+            assert!(statvfs(dir).unwrap().flags().contains(FsFlags::ST_NODEV));
+            let err = OpenOptions::new()
+                .write(true)
+                .open(dir.join("null-alias"))
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+        }
+        assert!(statvfs(root.path())
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_NOSUID));
+        assert!(statvfs(&nested)
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_RDONLY));
+        nix::mount::umount2(&nested, MntFlags::MNT_DETACH).unwrap();
+        nix::mount::umount2(root.path(), MntFlags::MNT_DETACH).unwrap();
+
+        let requested = HashSet::from([
+            oci::Capability::Chown,
+            oci::Capability::Mknod,
+            oci::Capability::SysAdmin,
+        ]);
+        let mut caps = oci::LinuxCapabilities::default();
+        caps.set_bounding(Some(requested.clone()));
+        caps.set_effective(Some(requested.clone()));
+        caps.set_permitted(Some(requested.clone()));
+        caps.set_inheritable(Some(requested));
+        caps.set_ambient(None);
+        let mut process = oci::Process::default();
+        process.set_capabilities(Some(caps));
+        capabilities::harden_process(&mut process);
+        let caps = process.capabilities().as_ref().unwrap();
+        let logfd = std::io::stdout().as_raw_fd();
+        capabilities::restrict_bounding_set(logfd, caps).unwrap();
+        capabilities::drop_privileges(logfd, caps).unwrap();
+        for set in [
+            caps::CapSet::Bounding,
+            caps::CapSet::Effective,
+            caps::CapSet::Permitted,
+            caps::CapSet::Inheritable,
+            caps::CapSet::Ambient,
+        ] {
+            let remaining = caps::read(None, set).unwrap();
+            assert!(!remaining.contains(&caps::Capability::CAP_MKNOD));
+            assert!(!remaining.contains(&caps::Capability::CAP_SYS_ADMIN));
+        }
+        assert_eq!(
+            stat::mknod(
+                &root.path().join("forbidden-node"),
+                SFlag::S_IFCHR,
+                Mode::S_IRUSR,
+                stat::makedev(1, 3),
+            ),
+            Err(Errno::EPERM)
+        );
+    }
+
+    #[test]
     #[serial(chdir)]
     fn test_init_rootfs() {
         let stdout_fd = std::io::stdout().as_raw_fd();
@@ -1318,7 +1516,111 @@ mod tests {
         spec.mounts_mut().as_mut().unwrap().push(oci_mount);
 
         let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
+        assert!(
+            ret.unwrap_err().to_string().contains("private tmpfs"),
+            "bind-mounted /dev must be rejected"
+        );
+        let dev_mount = spec.mounts_mut().as_mut().unwrap().last_mut().unwrap();
+        dev_mount.set_typ(Some("tmpfs".into()));
+        dev_mount.set_source(Some("tmpfs".into()));
+        let ret = init_rootfs(stdout_fd, &spec, &cpath, &mounts, true);
         assert!(ret.is_ok(), "Should pass. Got: {:?}", ret);
+    }
+
+    #[test]
+    #[serial(chdir)]
+    fn hardening_covers_rootfs_volumes_and_sysfs_but_not_private_devices() {
+        let root = tempdir().unwrap();
+        create_dir(root.path().join("dev")).unwrap();
+        let volume = tempdir().unwrap();
+        let mut spec = oci::Spec::default();
+        spec.set_root(Some(
+            oci::RootBuilder::default()
+                .path(root.path())
+                .build()
+                .unwrap(),
+        ));
+        spec.set_linux(Some(oci::Linux::default()));
+        let mounts = [
+            ("/dev", "tmpfs", "tmpfs"),
+            ("/dev/pts", "devpts", "devpts"),
+            ("/tmp", "tmpfs", "tmpfs"),
+            ("/volume", "bind", volume.path().to_str().unwrap()),
+            ("/sys", "sysfs", "sysfs"),
+        ];
+        spec.set_mounts(Some(
+            mounts
+                .iter()
+                .map(|(dest, typ, source)| {
+                    oci::MountBuilder::default()
+                        .destination(*dest)
+                        .typ(*typ)
+                        .source(*source)
+                        .options(vec!["rw".into(), "dev".into(), "rbind".into()])
+                        .build()
+                        .unwrap()
+                })
+                .collect(),
+        ));
+        // Only bind mounts should carry rbind.
+        for m in spec.mounts_mut().as_mut().unwrap() {
+            if m.typ().as_deref() != Some("bind") {
+                m.set_options(Some(vec!["rw".into(), "dev".into()]));
+            }
+        }
+        HARDENED_MOUNTS.with(|calls| calls.borrow_mut().clear());
+
+        init_rootfs(
+            std::io::stdout().as_raw_fd(),
+            &spec,
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+        )
+        .unwrap();
+
+        let calls = HARDENED_MOUNTS.with(|calls| calls.take());
+        assert_eq!(
+            calls,
+            vec![
+                (root.path().to_path_buf(), false),
+                (root.path().join("tmp"), false),
+                (root.path().join("volume"), false),
+                (root.path().join("sys"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_device_restrictions_use_identity_not_the_requested_name() {
+        let sysfs = tempdir().unwrap();
+        let mut dev = oci::LinuxDeviceBuilder::default()
+            .path("/dev/innocent-name")
+            .typ(oci::LinuxDeviceType::B)
+            .major(259)
+            .minor(1)
+            .build()
+            .unwrap();
+        assert!(validate_container_device(&dev, sysfs.path())
+            .unwrap_err()
+            .to_string()
+            .contains("raw block"));
+
+        dev.set_typ(oci::LinuxDeviceType::C);
+        let subsystem = sysfs.path().join("dev/char/259:1/subsystem");
+        create_dir_all(subsystem.parent().unwrap()).unwrap();
+        let dax_class = sysfs.path().join("class/dax");
+        create_dir_all(&dax_class).unwrap();
+        unix::fs::symlink(&dax_class, &subsystem).unwrap();
+        assert!(validate_container_device(&dev, sysfs.path())
+            .unwrap_err()
+            .to_string()
+            .contains("device-DAX"));
+        remove_file(&subsystem).unwrap();
+        let gpu_class = sysfs.path().join("class/drm");
+        create_dir_all(&gpu_class).unwrap();
+        unix::fs::symlink(gpu_class, subsystem).unwrap();
+        validate_container_device(&dev, sysfs.path()).unwrap();
     }
 
     #[test]

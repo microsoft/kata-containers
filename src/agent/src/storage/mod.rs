@@ -273,6 +273,7 @@ pub async fn add_storages(
     let mut processed_mount_points = HashSet::new();
 
     for storage in &storages {
+        block_handler::validate_pmem_storage(storage)?;
         // Try multi-layer storage handling first
         if let Some(result) = handle_multi_layer_storage(
             &logger,

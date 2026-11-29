@@ -1,10 +1,17 @@
 # Privileged Kata Containers
 
-> [!WARNING]
-> Whilst this functionality is supported, it can decrease the security of Kata Containers if not configured correctly.
+!!! warning
+    Whilst this functionality is supported, it can decrease the security of
+    Kata Containers if not configured correctly.
 
 Kata Containers supports creation of containers that are "privileged" (i.e. have additional capabilities and access
 that is not normally granted).
+
+The agent's [guest device hardening](../design/architecture/README.md#guest-device-hardening)
+also applies to privileged containers. Privileged mode does not bypass the
+capability allowlist, mandatory `nodev` and read-only sysfs mounts, or the
+restrictions on raw block devices and device-DAX. Workloads requiring those
+permissions are currently unsupported; there is no compatibility opt-out.
 
 ## Enabling privileged containers without host devices
 
@@ -16,8 +23,9 @@ that is not normally granted).
 By default, a privileged container attempts to expose all devices from the host. This is generally not supported in Kata
 Containers as the container is running a different kernel than the host.
 
-Instead, the following sections document how to disable this behavior in different container runtimes. Note that this
-mitigation does not affect a container's ability to mount *guest* devices.
+Instead, the following sections document how to disable this behavior in different container runtimes.
+This host-device setting is separate from guest device hardening: the agent also
+prevents containers from mounting guest devices by removing `SYS_ADMIN`.
 
 ## Containerd
 
