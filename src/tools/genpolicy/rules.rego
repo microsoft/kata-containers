@@ -1413,7 +1413,8 @@ erofs_verity_partitions_unique(i_storages) if {
     count(partitions) == count({p | some p in partitions})
 }
 
-# Every declared layer must be presented, so a duplicated non-layer storage can't take the place of an omitted one.
+# Every declared layer is covered by a presented storage, so no declared layer can be silently
+# dropped in favour of a duplicate of another storage.
 erofs_verity_layers_present(p_storages, i_storages) if {
     every p_layer in [s | some s in p_storages; s.driver == "erofs-verity-layer"] {
         some i_layer in i_storages
