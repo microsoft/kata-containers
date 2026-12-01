@@ -476,8 +476,9 @@ impl KataAgent {
         };
         self.set_connection(disconnected).await;
         if planned {
-            // shutdown makes old RPCs fail; wait for their guards before the
-            // caller pauses the VM so no host request is captured in flight.
+            // shutdown makes old RPCs fail; wait for their guards so each one
+            // has finished or will rearm on the next generation before the
+            // caller captures the snapshot.
             self.wait_for_activity(&self.reconnectable_calls, timeout)
                 .await
                 .context("quiesce reconnectable agent RPCs")?;
