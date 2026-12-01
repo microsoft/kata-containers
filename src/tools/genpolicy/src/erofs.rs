@@ -4,14 +4,14 @@
 //
 
 //! Reconstruction of the EROFS layer image that containerd's differ builds on
-//! the host, so that genpolicy can predict its dm-verity root hash (RM-42).
+//! the host, so that genpolicy can predict its dm-verity root hash.
 //!
 //! The host side is `plugins/diff/erofs` in containerd. For each image layer it
 //! decompresses the registry blob and pipes the tar into `mkfs.erofs`, then
 //! formats the result with dm-verity. Because every input to `mkfs.erofs` is
 //! pinned -- build timestamp, tar ordering, and the filesystem UUID -- the
 //! resulting image is a pure function of the layer content, and we can rebuild
-//! it here and hash it (RM-47).
+//! it here and hash it.
 //!
 //! This is deliberately an exact reproduction of containerd's command line
 //! rather than an equivalent one: any divergence produces a different root hash
@@ -79,8 +79,7 @@ pub fn layer_uuid(layer_digest: &str) -> String {
 /// excluding the program name.
 ///
 /// The order matters: containerd appends its own `-U` *after* the configured
-/// `mkfs_options`, and `mkfs.erofs` honours the last `-U` on the command line
-/// (RM-46).
+/// `mkfs_options`, and `mkfs.erofs` honours the last `-U` on the command line.
 pub fn mkfs_args(image_path: &Path, layer_digest: &str) -> Vec<String> {
     let mut args: Vec<String> = CONTAINERD_FIXED_OPTS
         .iter()

@@ -328,6 +328,7 @@ async fn get_users_from_layer(
     derive_verity: bool,
 ) -> Result<ImageLayer> {
     if let Some(layer) = layers_cache.get_layer(diff_id) {
+        // See the equivalent check in registry.rs.
         if !derive_verity || !layer.verity_hash.is_empty() {
             info!("Using cache file");
             return Ok(layer);

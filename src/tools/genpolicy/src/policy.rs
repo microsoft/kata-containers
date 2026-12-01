@@ -470,7 +470,12 @@ pub enum ImageLayerVerification {
     HostErofsDmVerity,
 }
 
-/// Marker driver for a declared layer: the presented driver and source are runtime-chosen.
+/// Marker driver for a declared EROFS lower layer.
+///
+/// The presented storage carries the real block driver ("blk" for virtio-blk-pci, the only
+/// one rules.rego accepts), which the declaration does not name. This marker instead tells
+/// rules.rego which matching rule applies, and keeps the generic rule, which requires equal
+/// drivers, from ever matching a declared layer.
 pub const EROFS_VERITY_LAYER_DRIVER: &str = "erofs-verity-layer";
 
 /// Configuration from "kubectl config".
@@ -1389,6 +1394,23 @@ fn add_missing_strings(src: &Vec<String>, dest: &mut Vec<String>) {
     debug!("src = {:?}, dest = {:?}", src, dest)
 }
 
+/// Declare one dm-verity backed EROFS lower layer per image layer.
+///
+/// containerd gives each image layer its own `layer.erofs`, and runtime-rs presents each
+/// as a GPT partition of a single block device, carrying the layer's dm-verity
+/// parameters in `X-kata.dmverity.*` storage options.
+///
+/// Two things are declared. The *shape*: how many lower layers there are, that each is
+/// EROFS, that each must be dm-verity backed, and where they mount. The layer count
+/// comes from the image manifest, so a host cannot add an extra lower layer to a
+/// container's stack, nor drop one, without the count disagreeing. And the *content*:
+/// the exact dm-verity table each layer must present, whose root hash binds the mounted
+/// bytes to the image the policy was generated for rather than merely requiring that
+/// some verity device be present.
+///
+/// The root hash is derived by rebuilding the layer's EROFS image locally with
+/// containerd's own `mkfs.erofs` invocation (see `crate::erofs`), which is reproducible
+/// for a fixed erofs-utils version.
 fn get_erofs_layer_storages(
     storages: &mut Vec<agent::Storage>,
     image_layer_verification: ImageLayerVerification,
@@ -1398,8 +1420,20 @@ fn get_erofs_layer_storages(
         return;
     }
 
-    // The runtime numbers GPT partitions in overlayfs lowerdir order: topmost layer first.
+    // Number the partitions topmost layer first. `image_layers` is in OCI manifest order
+    // (base first), but the runtime assigns GPT partitions in the order containerd's
+    // snapshotter lists the erofs mounts, which is overlayfs lowerdir order -- topmost
+    // first.
     for (index, layer) in image_layers.iter().rev().enumerate() {
+        // Both registry paths fail when the dm-verity data can't be derived, so a missing
+        // value here is a bug; fail loudly instead of declaring a layer nothing can match.
+        assert!(
+            !layer.verity_hash.is_empty() && layer.verity_hash_offset != 0,
+            "layer {} of the image has no derived dm-verity root hash or hash offset, but \
+             image_layer_verification is host-erofs-dm-verity",
+            layer.diff_id,
+        );
+
         storages.push(agent::Storage {
             driver: EROFS_VERITY_LAYER_DRIVER.to_string(),
             fstype: "erofs".to_string(),

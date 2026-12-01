@@ -1341,6 +1341,20 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
 
     print("allow_storage with image_guest_pull: true")
 }
+# A dm-verity backed EROFS image layer.
+#
+# Each image layer is its own erofs image, presented as one GPT partition of a single
+# block device. The guest device path is not predictable at policy generation time, so
+# the declaration does not name the presented storage's source or "blk" driver and
+# instead carries the marker driver "erofs-verity-layer". This body checks everything
+# that *is* predictable and constrains the shape of the rest.
+#
+# The security-relevant part is the option handling. The presented options must be
+# exactly the declared ones: the partition number and the whole dm-verity table (root
+# hash, hash offset, salt and superblock layout). A host therefore cannot bolt an
+# unrecognised X-kata option (say, one that disables verification, or an overlay-upper
+# marker) onto a layer that the policy believes is a read-only verity-protected lower
+# layer.
 allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with erofs verity layer: start")
 
@@ -1354,8 +1368,7 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     some p_storage in p_container.storages
     p_storage.driver == "erofs-verity-layer"
 
-    # The declared options pin the partition number and the whole dm-verity table: root hash,
-    # hash offset, salt and superblock layout.
+    # Every declared option is present, verbatim, and nothing else is.
     every p_option in p_storage.options {
         p_option in i_storage.options
     }
@@ -1386,7 +1399,10 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     print("allow_storage with blk: true")
 }
 
-# Each dm-verity layer must be a distinct partition, so one declared layer can't be presented twice.
+# No dm-verity layer may repeat another's partition, so one declared layer can't be presented
+# twice. runtime-rs attaches one block device spanning every layer's GPT partition, so all of
+# a container's lower layers present the same driver, guest device path and mount point; only
+# the partition number and the dm-verity options differ.
 erofs_verity_partitions_unique(i_storages) if {
     partitions := [o |
         some s in i_storages

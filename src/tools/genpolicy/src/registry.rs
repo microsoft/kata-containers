@@ -74,10 +74,13 @@ pub struct ImageLayer {
     pub diff_id: String,
     pub passwd: String,
     pub group: String,
-    /// dm-verity root hash of the layer's EROFS image, as the host EROFS differ builds it.
+    /// The dm-verity root hash the host's EROFS snapshotter will produce for this layer,
+    /// derived locally by rebuilding the layer image. Empty when image layer verification
+    /// is off.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verity_hash: String,
-    /// Byte offset of the dm-verity hash area in the layer's EROFS image file.
+    /// The byte offset of the dm-verity hash area in that layer image. Zero when image
+    /// layer verification is off.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub verity_hash_offset: u64,
 }
@@ -221,6 +224,7 @@ impl Container {
         })
     }
 
+    /// The image's layers, in manifest order (base layer first).
     pub fn get_image_layers(&self) -> &[ImageLayer] {
         &self.image_layers
     }
@@ -624,6 +628,9 @@ async fn get_users_from_layer(
     derive_verity: bool,
 ) -> Result<ImageLayer> {
     if let Some(layer) = layers_cache.get_layer(diff_id) {
+        // A cached entry is only usable if it carries a root hash. The cache is keyed by
+        // diff_id, which does not capture the compressed digest or the erofs-utils version
+        // the hash depends on, so an entry derived under different conditions is reused.
         if !derive_verity || !layer.verity_hash.is_empty() {
             info!("get_users_from_layer: using cache file");
             return Ok(layer);

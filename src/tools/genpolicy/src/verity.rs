@@ -8,7 +8,7 @@
 //! genpolicy needs to predict the dm-verity root hash that the host's EROFS
 //! snapshotter will produce for an image layer, so that the generated policy can
 //! bind each layer to its content rather than merely requiring that *some*
-//! verity device be present (RM-42).
+//! verity device be present.
 //!
 //! This computes the hash tree exactly as `veritysetup format` and the kernel's
 //! dm-verity target do, without writing it out -- only the root hash is needed.
@@ -174,7 +174,7 @@ mod tests {
     }
 
     /// Same content under the 512-byte layout containerd forces in tar-index
-    /// mode. We do not use that mode today (RM-49), but the geometry must stay
+    /// mode. We do not use that mode today, but the geometry must stay
     /// correct so that enabling it later is a configuration change only.
     #[test]
     fn root_hash_matches_veritysetup_at_512() {
