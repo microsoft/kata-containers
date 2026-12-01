@@ -2685,8 +2685,8 @@ impl VirtSandbox {
         let mut vm_paused = false;
         // Ordering is part of the snapshot protocol:
         // 1. stop health RPCs and pause containers while the agent is reachable;
-        // 2. drain writes and disconnect;
-        // 3. pause the VM and capture a disconnected-listening checkpoint.
+        // 2. drain writes, so no new RPC can start;
+        // 3. pause the VM, then close the host side of the agent connections.
         let operation: Result<Vec<resource::rootfs::RootfsSnapshotArtifacts>> = async {
             self.monitor.suspend().await;
             monitor_suspended = true;
@@ -2706,13 +2706,18 @@ impl VirtSandbox {
                 .context("prepare planned agent disconnect")?;
             disconnect_token = Some(token);
             agent_disconnected = true;
-            self.agent
+
+            let pause_result = self.hypervisor.pause_vm().await.context("pause VM");
+            vm_paused = pause_result.is_ok();
+            // Disconnect even if the pause failed: recovery reconnects with
+            // the token, which requires the Disconnected state.
+            let disconnect_result = self
+                .agent
                 .disconnect()
                 .await
-                .context("disconnect source agent")?;
-
-            self.hypervisor.pause_vm().await.context("pause VM")?;
-            vm_paused = true;
+                .context("disconnect source agent");
+            pause_result?;
+            disconnect_result?;
 
             self.save().await.context("persist sandbox state")?;
             let clh_staging = staging.join("clh");
