@@ -177,8 +177,8 @@
               "X-kata.dmverity-enabled=true",
               "X-kata.dmverity.roothash=a7dea2d54a79b64b248b9d85826fe8d01559e1f2b3d6879799f6d0e88ae69efb",
               "X-kata.dmverity.hashoffset=1056768",
-              "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-              "X-kata.dmverity.no-superblock=true"
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
             ],
             "source": "02/00",
             "shared": false
@@ -197,8 +197,8 @@
               "X-kata.dmverity-enabled=true",
               "X-kata.dmverity.roothash=8f0a8d67a9d2d5776f05b20c1f91e018310027de4dab783cc102df5a0a25666e",
               "X-kata.dmverity.hashoffset=1056768",
-              "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-              "X-kata.dmverity.no-superblock=true"
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
             ],
             "source": "02/00",
             "shared": false
@@ -270,8 +270,8 @@
               "X-kata.dmverity-enabled=true",
               "X-kata.dmverity.roothash=8f0a8d67a9d2d5776f05b20c1f91e018310027de4dab783cc102df5a0a25666e",
               "X-kata.dmverity.hashoffset=1056768",
-              "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-              "X-kata.dmverity.no-superblock=true"
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
             ],
             "source": "02/00",
             "shared": false
@@ -313,8 +313,8 @@
               "X-kata.dmverity-enabled=true",
               "X-kata.dmverity.roothash=a7dea2d54a79b64b248b9d85826fe8d01559e1f2b3d6879799f6d0e88ae69efb",
               "X-kata.dmverity.hashoffset=1056768",
-              "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-              "X-kata.dmverity.no-superblock=true"
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000",
+              "X-kata.dmverity.no-superblock=false"
             ],
             "source": "02/00",
             "shared": false
@@ -343,6 +343,53 @@
           "op": "add",
           "path": "/storages/1/options/-",
           "value": "X-kata.dmverity.blocksize=512"
+        }
+      ]
+    },
+    {
+      "description": "top layer with a salt other than containerd's default",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/7",
+          "value": "X-kata.dmverity.salt=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        }
+      ]
+    },
+    {
+      "description": "top layer without a salt",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/storages/1/options/7"
+        }
+      ]
+    },
+    {
+      "description": "top layer with a different hash offset",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/6",
+          "value": "X-kata.dmverity.hashoffset=1052672"
+        }
+      ]
+    },
+    {
+      "description": "top layer without a superblock",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/storages/1/options/8",
+          "value": "X-kata.dmverity.no-superblock=true"
         }
       ]
     }
