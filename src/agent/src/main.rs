@@ -70,9 +70,10 @@ use slog::{debug, error, info, o, warn, Logger};
 use uevent::watch_uevents;
 
 use futures::future::join_all;
+use futures::{Stream, StreamExt};
 use rustjail::pipestream::PipeStream;
 use tokio::{
-    io::AsyncWrite,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{
         watch::{channel, Receiver},
         Mutex,
@@ -161,26 +162,132 @@ fn announce(logger: &Logger, config: &AgentConfig) {
 // output to the vsock port specified, or stdout.
 async fn create_logger_task(rfd: RawFd, vsock_port: u32, shutdown: Receiver<bool>) -> Result<()> {
     let mut reader = PipeStream::from_fd(rfd);
-    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = if vsock_port > 0 {
-        let listenfd = socket::socket(
-            AddressFamily::Vsock,
-            SockType::Stream,
-            SockFlag::SOCK_CLOEXEC,
-            None,
-        )?;
+    if vsock_port == 0 {
+        let _ = util::interruptable_io_copier(&mut reader, tokio::io::stdout(), shutdown).await;
+        return Ok(());
+    }
 
-        let addr = VsockAddr::new(libc::VMADDR_CID_ANY, vsock_port);
-        socket::bind(listenfd.as_raw_fd(), &addr)?;
-        socket::listen(&listenfd, nix::sys::socket::Backlog::new(1).unwrap())?;
+    let listenfd = socket::socket(
+        AddressFamily::Vsock,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
 
-        Box::new(util::get_vsock_stream(listenfd.into_raw_fd()).await?)
-    } else {
-        Box::new(tokio::io::stdout())
-    };
+    let addr = VsockAddr::new(libc::VMADDR_CID_ANY, vsock_port);
+    socket::bind(listenfd.as_raw_fd(), &addr)?;
+    socket::listen(&listenfd, nix::sys::socket::Backlog::new(1).unwrap())?;
 
-    let _ = util::interruptable_io_copier(&mut reader, &mut writer, shutdown).await;
+    let incoming = util::get_vsock_incoming(listenfd.into_raw_fd());
+    let _ = forward_logs(reader, incoming, shutdown).await;
 
     Ok(())
+}
+
+// Forward logger output to the host's log connection. The host reconnects
+// across VM snapshot and restore, so the listener stays open.
+//
+// Until the host first connects, the pipe is left unread so boot logs wait in
+// it, as they always have. After that the pipe is always read, and logs
+// written while no host is connected are discarded, so a disconnected host
+// can never block the logger. The pipe is never closed here, because its
+// writer turns EPIPE into a panic that stops agent logging.
+//
+// This task must not log through slog, because its output is the logger pipe.
+async fn forward_logs<R, S, W>(
+    mut reader: R,
+    mut incoming: S,
+    mut shutdown: Receiver<bool>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    S: Stream<Item = std::io::Result<W>> + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = [0u8; 8192];
+    // Each record is one JSON line, and the host stops forwarding on a
+    // partial one, so every connection must start at a record boundary.
+    let mut at_record_start = true;
+
+    let mut writer = tokio::select! {
+        _ = shutdown.changed() => return Ok(()),
+        writer = next_log_connection(&mut incoming) => writer,
+    };
+
+    loop {
+        // Connected: copy logs until a write fails.
+        let mut skip_partial = !at_record_start;
+        loop {
+            let len = tokio::select! {
+                _ = shutdown.changed() => return Ok(()),
+                result = read_logs(&mut reader, &mut buf) => result?,
+            };
+            if len == 0 {
+                return Ok(());
+            }
+            at_record_start = buf[len - 1] == b'\n';
+            let mut data = &buf[..len];
+            if skip_partial {
+                match data.iter().position(|&b| b == b'\n') {
+                    Some(end) => data = &data[end + 1..],
+                    None => continue,
+                }
+                skip_partial = false;
+            }
+            let written = tokio::select! {
+                _ = shutdown.changed() => return Ok(()),
+                result = writer.write_all(data) => result,
+            };
+            if written.is_err() {
+                break;
+            }
+        }
+
+        // Disconnected: discard logs until the host reconnects.
+        writer = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Ok(()),
+                writer = next_log_connection(&mut incoming) => break writer,
+                result = read_logs(&mut reader, &mut buf) => {
+                    let len = result?;
+                    if len == 0 {
+                        return Ok(());
+                    }
+                    at_record_start = buf[len - 1] == b'\n';
+                }
+            }
+        };
+    }
+}
+
+async fn read_logs<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf).await {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+async fn next_log_connection<S, W>(incoming: &mut S) -> W
+where
+    S: Stream<Item = std::io::Result<W>> + Unpin,
+{
+    loop {
+        match incoming.next().await {
+            Some(Ok(stream)) => return stream,
+            Some(Err(e)) => {
+                eprintln!("WARN: agent log listener accept failed: {e}");
+                // Avoid spinning on a persistent accept error.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            None => {
+                eprintln!("WARN: agent log listener closed");
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 async fn real_main(init_mode: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -892,5 +999,178 @@ mod tests {
             let msg = format!("{msg}, result: {result:?}");
             assert_result!(d.result, result, msg);
         }
+    }
+
+    use futures::channel::mpsc;
+    use tokio::io::{duplex, AsyncBufReadExt, DuplexStream};
+
+    struct LogForwarderHarness {
+        logs: DuplexStream,
+        connect: mpsc::UnboundedSender<std::io::Result<DuplexStream>>,
+        _shutdown: tokio::sync::watch::Sender<bool>,
+        task: JoinHandle<std::io::Result<()>>,
+    }
+
+    impl LogForwarderHarness {
+        fn new() -> Self {
+            let (logs, reader) = duplex(1024);
+            let (connect, incoming) = mpsc::unbounded();
+            let (shutdown, shutdown_rx) = channel(false);
+            let task = tokio::spawn(forward_logs(reader, incoming, shutdown_rx));
+            Self {
+                logs,
+                connect,
+                _shutdown: shutdown,
+                task,
+            }
+        }
+
+        // Returns the host end of a new log connection.
+        fn connect(&self, capacity: usize) -> DuplexStream {
+            let (host, guest) = duplex(capacity);
+            self.connect.unbounded_send(Ok(guest)).unwrap();
+            host
+        }
+
+        fn fail_accept(&self) {
+            self.connect
+                .unbounded_send(Err(std::io::Error::other("accept failed")))
+                .unwrap();
+        }
+
+        async fn log(&mut self, line: &[u8]) {
+            self.logs.write_all(line).await.unwrap();
+        }
+
+        async fn finish(self) {
+            drop(self.logs);
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    async fn read_line_exact(host: &mut DuplexStream, expected: &[u8]) {
+        let mut got = vec![0u8; expected.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), host.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn test_forward_logs_holds_logs_until_first_connection() {
+        let mut harness = LogForwarderHarness::new();
+
+        harness.log(b"early\n").await;
+        let mut host = harness.connect(1024);
+        read_line_exact(&mut host, b"early\n").await;
+
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn test_forward_logs_survives_host_reconnect() {
+        let mut harness = LogForwarderHarness::new();
+
+        let mut host = harness.connect(1024);
+        harness.log(b"one\n").await;
+        read_line_exact(&mut host, b"one\n").await;
+
+        // The host drops its end, as the shim does around a VM snapshot. The
+        // next write fails and the forwarder waits for a new connection.
+        drop(host);
+        harness.log(b"lost\n").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut host = harness.connect(1024);
+        harness.log(b"two\n").await;
+        read_line_exact(&mut host, b"two\n").await;
+
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn test_forward_logs_reconnect_starts_at_record_boundary() {
+        let mut harness = LogForwarderHarness::new();
+
+        let mut host = harness.connect(1024);
+        harness.log(b"one\n").await;
+        read_line_exact(&mut host, b"one\n").await;
+        drop(host);
+
+        // The host is gone part-way through a record.
+        harness.log(b"hello wo").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // The next host gets the next whole record, not the suffix.
+        let mut host = harness.connect(1024);
+        harness.log(b"rld\nnext\n").await;
+        read_line_exact(&mut host, b"next\n").await;
+
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn test_forward_logs_accept_error_does_not_duplicate_bytes() {
+        let mut harness = LogForwarderHarness::new();
+
+        // Let a write fill the host's buffer and block part-way through.
+        let mut host = harness.connect(4);
+        harness.log(b"hello world\n").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // An accept error must not interrupt or restart the blocked write.
+        harness.fail_accept();
+        read_line_exact(&mut host, b"hello world\n").await;
+        harness.log(b"next\n").await;
+        read_line_exact(&mut host, b"next\n").await;
+
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn test_forward_logs_disconnected_host_never_blocks_the_logger() {
+        let mut harness = LogForwarderHarness::new();
+
+        let mut host = harness.connect(1024);
+        harness.log(b"one\n").await;
+        read_line_exact(&mut host, b"one\n").await;
+        drop(host);
+
+        // Far more than the pipe holds, with the host gone. The logger must
+        // never block, or agent shutdown hangs while it flushes.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for i in 0..16384 {
+                harness.log(format!("record-{i:08}\n").as_bytes()).await;
+            }
+        })
+        .await
+        .expect("logger blocked with the host disconnected");
+
+        // A new host receives only whole records, ending with the latest.
+        let host = harness.connect(1024);
+        harness.log(b"last\n").await;
+        let mut lines = tokio::io::BufReader::new(host).lines();
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if line == "last" {
+                break;
+            }
+            assert!(
+                line.len() == 15 && line.starts_with("record-"),
+                "unexpected line: {:?}",
+                line
+            );
+        }
+
+        harness.finish().await;
     }
 }
