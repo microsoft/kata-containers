@@ -40,6 +40,14 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 /// as raw bytes because that constant is a hex string.
 pub const CONTAINERD_DEFAULT_SALT: [u8; 32] = [0u8; 32];
 
+/// containerd's differ writes a dm-verity superblock at the hash offset, ahead of the hash tree.
+pub const CONTAINERD_NO_SUPERBLOCK: bool = false;
+
+/// `CONTAINERD_DEFAULT_SALT` as the hex string the agent's dm-verity options carry.
+pub fn containerd_default_salt_hex() -> String {
+    hex(&CONTAINERD_DEFAULT_SALT)
+}
+
 /// Compute the dm-verity root hash of `path`, as lowercase hex.
 ///
 /// `data_block_size` and `hash_block_size` must both be non-zero multiples of

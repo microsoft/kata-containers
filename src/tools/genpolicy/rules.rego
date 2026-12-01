@@ -1354,13 +1354,13 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     some p_storage in p_container.storages
     p_storage.driver == "erofs-verity-layer"
 
-    # The declared options carry the partition number and root hash; the runtime may only add
-    # the dm-verity layout parameters that the root hash already pins.
+    # The declared options pin the partition number and the whole dm-verity table: root hash,
+    # hash offset, salt and superblock layout.
     every p_option in p_storage.options {
         p_option in i_storage.options
     }
     every i_option in i_storage.options {
-        allow_erofs_verity_option(p_storage, i_option)
+        i_option in p_storage.options
     }
 
     print("allow_storage with erofs verity layer: true")
@@ -1384,13 +1384,6 @@ allow_storage(p_container, i_storage, bundle_id, sandbox_id) if {
     allow_block_storage(p_container.storages, i_storage, bundle_id, sandbox_id)
 
     print("allow_storage with blk: true")
-}
-
-allow_erofs_verity_option(p_storage, i_option) if {
-    i_option in p_storage.options
-}
-allow_erofs_verity_option(p_storage, i_option) if {
-    regex.match("^X-kata\\.dmverity\\.(hashoffset=[0-9]+|salt=[0-9a-f]{64}|no-superblock=(true|false))$", i_option)
 }
 
 # Each dm-verity layer must be a distinct partition, so one declared layer can't be presented twice.

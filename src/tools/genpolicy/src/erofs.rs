@@ -131,8 +131,9 @@ pub fn build_layer_image(
     Ok(image_path)
 }
 
-/// Derive the dm-verity root hash the host will compute for an image layer.
-pub fn layer_root_hash(decompressed_tar: &Path, layer_digest: &str) -> Result<String> {
+/// Derive the dm-verity root hash the host will compute for an image layer, and the byte offset
+/// of its hash area.
+pub fn layer_root_hash(decompressed_tar: &Path, layer_digest: &str) -> Result<(String, u64)> {
     let temp_dir = tempfile::tempdir()?;
     let image = build_layer_image(decompressed_tar, layer_digest, temp_dir.path())?;
     let hash = crate::verity::root_hash(
@@ -141,8 +142,11 @@ pub fn layer_root_hash(decompressed_tar: &Path, layer_digest: &str) -> Result<St
         crate::verity::DEFAULT_BLOCK_SIZE,
         &crate::verity::CONTAINERD_DEFAULT_SALT,
     )?;
-    info!("layer_root_hash: layer {layer_digest} -> {hash}");
-    Ok(hash)
+    // containerd starts the hash area at the first block boundary after the image.
+    let block_size = crate::verity::DEFAULT_BLOCK_SIZE as u64;
+    let hash_offset = std::fs::metadata(&image)?.len().div_ceil(block_size) * block_size;
+    info!("layer_root_hash: layer {layer_digest} -> {hash}, hash offset {hash_offset}");
+    Ok((hash, hash_offset))
 }
 
 #[cfg(test)]
@@ -247,7 +251,7 @@ mod tests {
             (Ok(t), Ok(d), Ok(h)) => (t, d, h),
             _ => return,
         };
-        let hash = layer_root_hash(Path::new(&tar), &digest).unwrap();
+        let (hash, _) = layer_root_hash(Path::new(&tar), &digest).unwrap();
         assert_eq!(hash, expected);
     }
 }

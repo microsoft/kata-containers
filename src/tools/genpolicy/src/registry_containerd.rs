@@ -355,9 +355,9 @@ async fn get_users_from_layer(
         ));
     }
 
-    let verity_hash =
+    let (verity_hash, verity_hash_offset) =
         match crate::registry::get_verity_hash(&decompressed_path, layer_digest, derive_verity) {
-            Ok(hash) => hash,
+            Ok(verity) => verity,
             Err(e) => {
                 temp_dir.close()?;
                 return Err(e);
@@ -375,6 +375,7 @@ async fn get_users_from_layer(
                 passwd,
                 group,
                 verity_hash,
+                verity_hash_offset,
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)

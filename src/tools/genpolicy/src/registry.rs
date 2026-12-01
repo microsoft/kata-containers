@@ -77,6 +77,13 @@ pub struct ImageLayer {
     /// dm-verity root hash of the layer's EROFS image, as the host EROFS differ builds it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verity_hash: String,
+    /// Byte offset of the dm-verity hash area in the layer's EROFS image file.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub verity_hash_offset: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// See https://docs.docker.com/reference/dockerfile/#volume.
@@ -645,13 +652,14 @@ async fn get_users_from_layer(
         bail!(format!("Failed to decompress image layer, error {e}"));
     };
 
-    let verity_hash = match get_verity_hash(&decompressed_path, layer_digest, derive_verity) {
-        Ok(hash) => hash,
-        Err(e) => {
-            temp_dir.close()?;
-            return Err(e);
-        }
-    };
+    let (verity_hash, verity_hash_offset) =
+        match get_verity_hash(&decompressed_path, layer_digest, derive_verity) {
+            Ok(verity) => verity,
+            Err(e) => {
+                temp_dir.close()?;
+                return Err(e);
+            }
+        };
 
     match get_users_from_decompressed_layer(&decompressed_path) {
         Err(e) => {
@@ -664,6 +672,7 @@ async fn get_users_from_layer(
                 passwd,
                 group,
                 verity_hash,
+                verity_hash_offset,
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)
@@ -680,9 +689,9 @@ pub fn get_verity_hash(
     decompressed_path: &Path,
     layer_digest: &str,
     derive_verity: bool,
-) -> Result<String> {
+) -> Result<(String, u64)> {
     if !derive_verity {
-        return Ok(String::new());
+        return Ok((String::new(), 0));
     }
     crate::erofs::layer_root_hash(decompressed_path, layer_digest)
         .map_err(|e| anyhow!("Failed to derive dm-verity root hash for layer {layer_digest}: {e}"))

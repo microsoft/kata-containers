@@ -1410,6 +1410,15 @@ fn get_erofs_layer_storages(
                 format!("X-kata.partition-number={}", index + 1),
                 "X-kata.dmverity-enabled=true".to_string(),
                 format!("X-kata.dmverity.roothash={}", layer.verity_hash),
+                format!("X-kata.dmverity.hashoffset={}", layer.verity_hash_offset),
+                format!(
+                    "X-kata.dmverity.salt={}",
+                    crate::verity::containerd_default_salt_hex()
+                ),
+                format!(
+                    "X-kata.dmverity.no-superblock={}",
+                    crate::verity::CONTAINERD_NO_SUPERBLOCK
+                ),
             ],
             mount_point: "$(root_path)".to_string(),
             ..Default::default()

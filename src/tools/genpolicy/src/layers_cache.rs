@@ -138,6 +138,7 @@ mod tests {
             passwd: "root:x:0:0:root:/root:/bin/sh".to_string(),
             group: "root:x:0:".to_string(),
             verity_hash: String::new(),
+            verity_hash_offset: 0,
         });
 
         cache.persist();
