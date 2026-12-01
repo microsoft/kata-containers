@@ -3,14 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use anyhow::{anyhow, Result};
-use futures::StreamExt;
 use std::io;
 use std::io::ErrorKind;
 use std::os::unix::io::{FromRawFd, RawFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch::Receiver;
-use tokio_vsock::{Incoming, VsockListener, VsockStream};
+use tokio_vsock::{Incoming, VsockListener};
 use tracing::instrument;
 
 // Size of I/O read buffer
@@ -60,16 +58,6 @@ where
 #[instrument]
 pub fn get_vsock_incoming(fd: RawFd) -> Incoming {
     unsafe { VsockListener::from_raw_fd(fd).incoming() }
-}
-
-#[instrument]
-pub async fn get_vsock_stream(fd: RawFd) -> Result<VsockStream> {
-    let stream = get_vsock_incoming(fd)
-        .next()
-        .await
-        .ok_or_else(|| anyhow!("cannot handle incoming vsock connection"))?;
-
-    Ok(stream?)
 }
 
 pub fn merge<T>(v1: &mut Option<Vec<T>>, v2: &Option<Vec<T>>) -> Option<Vec<T>>
