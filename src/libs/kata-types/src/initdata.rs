@@ -4,7 +4,7 @@
 //
 
 use crate::sl;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,45 @@ fn adjust_digest(digest: &[u8], platform: ProtectedPlatform) -> Vec<u8> {
 
     // Vec<u8>
     adjusted
+}
+
+/// Checks a launch field (`HOST_DATA` on SEV-SNP, `MRCONFIGID` on TDX) against the initdata
+/// digest, or against all zeros when there is no initdata.
+pub fn verify_launch_field(
+    platform: ProtectedPlatform,
+    launched: &[u8],
+    digest: Option<&[u8]>,
+) -> Result<()> {
+    let field = match platform {
+        ProtectedPlatform::Snp => "HOST_DATA",
+        ProtectedPlatform::Tdx => "MRCONFIGID",
+        ProtectedPlatform::Cca | ProtectedPlatform::Se | ProtectedPlatform::NoProtection => {
+            bail!("{platform:?} has no launch field to check initdata against")
+        }
+    };
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    match digest {
+        Some(digest) => {
+            let expected = adjust_digest(digest, platform);
+            ensure!(
+                launched == expected,
+                "{field} is {}, expected {}",
+                encode(launched),
+                encode(&expected)
+            );
+        }
+        None => {
+            // All zeros, at the field's size.
+            let unset = adjust_digest(&[], platform);
+            ensure!(
+                launched == unset,
+                "{field} is {}, but no initdata was provided",
+                encode(launched)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Parse initdata
@@ -547,5 +586,61 @@ url = 'http://kbs-service.xxx.cluster.local:8080'
             "the encoded initdata toml should not contain escaped newlines, but does:\n{}",
             doc
         )
+    }
+
+    fn launch_digest(len: u8) -> Vec<u8> {
+        (1..=len).collect()
+    }
+
+    fn padded_mrconfigid(digest: &[u8]) -> Vec<u8> {
+        [digest, &[0; 16]].concat()
+    }
+
+    #[test]
+    fn test_verify_launch_field_matches_digest() {
+        let digest = launch_digest(32);
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &digest, Some(&digest)).is_ok());
+        assert!(verify_launch_field(
+            ProtectedPlatform::Tdx,
+            &padded_mrconfigid(&digest),
+            Some(&digest)
+        )
+        .is_ok());
+
+        // sha384 and sha512 digests are truncated to the field's size.
+        let sha384 = launch_digest(48);
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &sha384[..32], Some(&sha384)).is_ok());
+        let sha512 = launch_digest(64);
+        assert!(verify_launch_field(ProtectedPlatform::Tdx, &sha512[..48], Some(&sha512)).is_ok());
+    }
+
+    #[test]
+    fn test_verify_launch_field_rejects_other_values() {
+        let digest = launch_digest(32);
+        let mut other = digest.clone();
+        other[31] ^= 0xff;
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &other, Some(&digest)).is_err());
+        assert!(verify_launch_field(
+            ProtectedPlatform::Tdx,
+            &padded_mrconfigid(&other),
+            Some(&digest)
+        )
+        .is_err());
+
+        // An unset field doesn't bind the initdata.
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &[0; 32], Some(&digest)).is_err());
+        assert!(verify_launch_field(ProtectedPlatform::Tdx, &[0; 48], Some(&digest)).is_err());
+    }
+
+    #[test]
+    fn test_verify_launch_field_without_initdata() {
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &[0; 32], None).is_ok());
+        assert!(verify_launch_field(ProtectedPlatform::Tdx, &[0; 48], None).is_ok());
+
+        let digest = launch_digest(32);
+        assert!(verify_launch_field(ProtectedPlatform::Snp, &digest, None).is_err());
+        assert!(
+            verify_launch_field(ProtectedPlatform::Tdx, &padded_mrconfigid(&digest), None).is_err()
+        );
     }
 }
