@@ -10,23 +10,14 @@
 //! bind each layer to its content rather than merely requiring that *some*
 //! verity device be present.
 //!
-//! This computes the hash tree exactly as `veritysetup format` and the kernel's
-//! dm-verity target do, without writing it out -- only the root hash is needed.
-//! The tree is built bottom-up: every data block is hashed as `salt || block`,
-//! the resulting digests are packed into hash blocks (zero-padded to the hash
-//! block size), each hash block is hashed the same way, and the process repeats
-//! until a level fits in a single hash block. The root hash is that final
-//! block's digest.
-//!
-//! Verified against `veritysetup format --no-superblock` (cryptsetup 2.7.x,
-//! hash type 1, sha256) for both the 4096-byte layout containerd uses in its
-//! default tar mode and the 512-byte layout it uses in tar-index mode; see the
-//! golden vectors in the tests below.
+//! The hash tree is built by `veritysetup format` from cryptsetup, the reference
+//! dm-verity implementation, with the parameters containerd's differ uses (hash
+//! type 1, sha256, containerd's salt). Only the root hash is kept; the tree itself
+//! is written to a temporary file and discarded.
 
-use anyhow::{anyhow, Result};
-use sha2::{Digest, Sha256};
-use std::io::Read;
+use anyhow::{anyhow, bail, Result};
 use std::path::Path;
+use std::process::Command;
 
 /// Size of a sha256 digest, in bytes.
 const DIGEST_SIZE: usize = 32;
@@ -50,9 +41,8 @@ pub fn containerd_default_salt_hex() -> String {
 
 /// Compute the dm-verity root hash of `path`, as lowercase hex.
 ///
-/// `data_block_size` and `hash_block_size` must both be non-zero multiples of
-/// the digest size; a short trailing data block is zero-padded, matching the
-/// way containerd pre-allocates the hash area at a block-aligned offset.
+/// `path` must be a whole number of data blocks: `veritysetup` ignores a trailing
+/// partial block, which would leave those bytes unverified.
 pub fn root_hash(
     path: &Path,
     data_block_size: usize,
@@ -65,70 +55,53 @@ pub fn root_hash(
         ));
     }
 
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| anyhow!("failed to open {} for hashing: {e}", path.display()))?;
-
-    let mut digests: Vec<u8> = Vec::new();
-    let mut block = vec![0u8; data_block_size];
-    loop {
-        let read = read_full(&mut file, &mut block)?;
-        if read == 0 {
-            break;
-        }
-        block[read..].fill(0);
-        digests.extend_from_slice(&hash_block(salt, &block));
+    let len = std::fs::metadata(path)
+        .map_err(|e| anyhow!("failed to stat {} for hashing: {e}", path.display()))?
+        .len();
+    if len == 0 {
+        bail!("cannot compute a root hash over an empty file");
+    }
+    if len % data_block_size as u64 != 0 {
+        bail!(
+            "{} is {len} bytes, not a whole number of {data_block_size}-byte blocks",
+            path.display()
+        );
     }
 
-    if digests.is_empty() {
-        return Err(anyhow!("cannot compute a root hash over an empty file"));
+    let temp_dir = tempfile::tempdir()?;
+    let hash_tree = temp_dir.path().join("hash-tree");
+    let root_hash_file = temp_dir.path().join("root-hash");
+    let output = Command::new("veritysetup")
+        .arg("format")
+        .arg(path)
+        .arg(&hash_tree)
+        .arg("--format=1")
+        .arg("--hash=sha256")
+        .arg(format!("--data-block-size={data_block_size}"))
+        .arg(format!("--hash-block-size={hash_block_size}"))
+        .arg(format!("--salt={}", hex(salt)))
+        .arg("--no-superblock")
+        .arg(format!("--root-hash-file={}", root_hash_file.display()))
+        .output()
+        .map_err(|e| {
+            anyhow!(
+                "failed to run veritysetup (is cryptsetup installed?): {e}. \
+                 Deriving EROFS layer root hashes requires veritysetup"
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "veritysetup format failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
-    // A single data block has no hash levels: dm-verity's root hash is that block's hash.
-    if digests.len() == DIGEST_SIZE {
-        return Ok(hex(&digests));
+    let hash = std::fs::read_to_string(&root_hash_file)?.trim().to_string();
+    if hash.len() != 2 * DIGEST_SIZE || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("veritysetup returned an unexpected root hash {hash:?}");
     }
-
-    // Digests per hash block; the remainder of a partially filled hash block is
-    // zeroed so that its hash is well defined.
-    let per_block = hash_block_size / DIGEST_SIZE;
-    loop {
-        let blocks = digests.len().div_ceil(per_block * DIGEST_SIZE);
-        let mut next = Vec::with_capacity(blocks * DIGEST_SIZE);
-        let mut padded = vec![0u8; hash_block_size];
-        for chunk in digests.chunks(per_block * DIGEST_SIZE) {
-            padded[..chunk.len()].copy_from_slice(chunk);
-            padded[chunk.len()..].fill(0);
-            if blocks == 1 {
-                return Ok(hex(&hash_block(salt, &padded)));
-            }
-            next.extend_from_slice(&hash_block(salt, &padded));
-        }
-        digests = next;
-    }
-}
-
-fn hash_block(salt: &[u8], block: &[u8]) -> [u8; DIGEST_SIZE] {
-    let mut hasher = Sha256::new();
-    hasher.update(salt);
-    hasher.update(block);
-    hasher.finalize().into()
-}
-
-/// Read until `buf` is full or EOF, returning how many bytes were read.
-///
-/// `Read::read` is permitted to return short reads, so a single call cannot be
-/// used to detect a partial final block.
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(anyhow!("failed to read layer image: {e}")),
-        }
-    }
-    Ok(filled)
+    Ok(hash.to_ascii_lowercase())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -143,6 +116,18 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The tests that run `veritysetup` are skipped where cryptsetup is not installed.
+    fn veritysetup_missing() -> bool {
+        let missing = Command::new("veritysetup")
+            .arg("--version")
+            .output()
+            .is_err();
+        if missing {
+            eprintln!("skipping: veritysetup not found");
+        }
+        missing
+    }
 
     /// Writes a deterministic 3000-block file: block `i` is the little-endian
     /// u32 `i` repeated to fill 4096 bytes. The golden hashes below were taken
@@ -165,6 +150,9 @@ mod tests {
     ///       --hash-block-size=4096 --salt=00..00 --no-superblock
     #[test]
     fn root_hash_matches_veritysetup_at_4096() {
+        if veritysetup_missing() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let img = deterministic_image(dir.path());
         assert_eq!(
@@ -178,6 +166,9 @@ mod tests {
     /// correct so that enabling it later is a configuration change only.
     #[test]
     fn root_hash_matches_veritysetup_at_512() {
+        if veritysetup_missing() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let img = deterministic_image(dir.path());
         assert_eq!(
@@ -192,6 +183,9 @@ mod tests {
     /// any other salt.
     #[test]
     fn salt_changes_the_root_hash() {
+        if veritysetup_missing() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let img = deterministic_image(dir.path());
         let zero = root_hash(&img, 4096, 4096, &CONTAINERD_DEFAULT_SALT).unwrap();
@@ -199,22 +193,14 @@ mod tests {
         assert_ne!(zero, other);
     }
 
-    /// A trailing partial block is zero-padded, exactly as dm-verity treats a
-    /// device whose length is not a whole number of blocks. Appending the
-    /// padding explicitly must therefore give the same answer.
+    /// `veritysetup` ignores a trailing partial block, so such a file must be rejected
+    /// rather than hashed with its last bytes left unverified.
     #[test]
-    fn trailing_partial_block_is_zero_padded() {
+    fn unaligned_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let short = dir.path().join("short.img");
-        let padded = dir.path().join("padded.img");
-        std::fs::write(&short, b"hello world").unwrap();
-        let mut full = b"hello world".to_vec();
-        full.resize(4096, 0);
-        std::fs::write(&padded, &full).unwrap();
-        assert_eq!(
-            root_hash(&short, 4096, 4096, &CONTAINERD_DEFAULT_SALT).unwrap(),
-            root_hash(&padded, 4096, 4096, &CONTAINERD_DEFAULT_SALT).unwrap()
-        );
+        let img = dir.path().join("unaligned.img");
+        std::fs::write(&img, vec![0u8; 4097]).unwrap();
+        assert!(root_hash(&img, 4096, 4096, &CONTAINERD_DEFAULT_SALT).is_err());
     }
 
     /// An empty file has no data blocks and therefore no root hash; returning
@@ -230,6 +216,9 @@ mod tests {
     /// Expected value from `veritysetup format` (zero salt, 4096-byte blocks).
     #[test]
     fn single_block_root_hash_matches_veritysetup() {
+        if veritysetup_missing() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("one.img");
         let mut data = b"hello world".to_vec();
