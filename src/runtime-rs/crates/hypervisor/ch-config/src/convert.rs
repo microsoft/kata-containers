@@ -7,7 +7,7 @@ use crate::ProtectionDevConfig;
 use crate::VmConfig;
 use crate::{
     ConsoleConfig, ConsoleOutputMode, CpuFeatures, CpuTopology, CpusConfig, DiskConfig, ImageType,
-    MemoryConfig, MemoryZoneConfig, PayloadConfig, PmemConfig, RngConfig, VsockConfig,
+    MemoryConfig, MemoryZoneConfig, PayloadConfig, PmemConfig, RngConfig, RtcConfig, VsockConfig,
 };
 use anyhow::Result;
 use kata_types::config::default::DEFAULT_CH_ENTROPY_SOURCE;
@@ -62,22 +62,16 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         let boot_disks = n.boot_disks;
         let protection_dev = n.protection_device;
 
-        let template_memory = if cfg.vm_template.boot_to_be_template {
-            Some(template_memory_config(&cfg).map_err(VmConfigError::MemoryError)?)
-        } else {
-            None
-        };
+        let cpus = CpusConfig::try_from(cfg.cpu_info.clone()).map_err(VmConfigError::CPUError)?;
 
-        let cpus = CpusConfig::try_from(cfg.cpu_info).map_err(VmConfigError::CPUError)?;
-
-        let rng = RngConfig::from(cfg.machine_info);
+        let rng = RngConfig::from(cfg.machine_info.clone());
 
         // Note how CH handles the different image types:
         //
         // - An initrd/initramfs is specified in PayloadConfig.
         // - An image is specified in DiskConfig.
         //   Note: pmem is not used as it's not properly supported by Cloud Hypervisor.
-        let boot_info = cfg.boot_info;
+        let boot_info = cfg.boot_info.clone();
 
         let use_initrd = !boot_info.initrd.is_empty();
         let use_image = !boot_info.image.is_empty();
@@ -114,10 +108,12 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         let serial = get_serial_cfg(debug);
         let console = get_console_cfg();
 
-        let memory = match template_memory {
-            Some(memory) => memory,
-            None => MemoryConfig::try_from(cfg.memory_info).map_err(VmConfigError::MemoryError)?,
-        };
+        let memory = if cfg.file_backed_memory.is_some() {
+            file_backed_memory_config(&cfg)
+        } else {
+            MemoryConfig::try_from(cfg.memory_info)
+        }
+        .map_err(VmConfigError::MemoryError)?;
 
         std::fs::create_dir_all(sandbox_path.clone())
             .map_err(|e| VmConfigError::SandboxError(sandbox_path, e.to_string()))?;
@@ -146,6 +142,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
             disks,
             vsock: Some(vsock),
             rng,
+            rtc: Some(RtcConfig::default()),
             balloon,
 
             ..Default::default()
@@ -200,18 +197,24 @@ impl TryFrom<MemoryInfo> for MemoryConfig {
             return Err(MemoryConfigError::DefaultMemSizeTooBig);
         }
 
-        // The amount of memory that can be hot-plugged is the total less the
-        // amount allocated at VM start.
-        let hotplug_size_bytes = max_mem_bytes
-            .checked_sub(mem_bytes)
-            .ok_or(())
-            .map_err(|_| MemoryConfigError::BadMemSizeForHotplug(max_mem_bytes))?;
-
-        let hotplug_size = Some(
-            checked_next_multiple_of(hotplug_size_bytes, PMEM_ALIGN_BYTES)
+        // A non-null hotplug region, even a 0-sized one, makes copy-on-write
+        // restores fall back to eager copies.
+        let hotplug_size = if mem.disable_hotplug_memory {
+            None
+        } else {
+            // The amount of memory that can be hot-plugged is the total less the
+            // amount allocated at VM start.
+            let hotplug_size_bytes = max_mem_bytes
+                .checked_sub(mem_bytes)
                 .ok_or(())
-                .map_err(|_| MemoryConfigError::BadPmemAlign(hotplug_size_bytes))?,
-        );
+                .map_err(|_| MemoryConfigError::BadMemSizeForHotplug(max_mem_bytes))?;
+
+            Some(
+                checked_next_multiple_of(hotplug_size_bytes, PMEM_ALIGN_BYTES)
+                    .ok_or(())
+                    .map_err(|_| MemoryConfigError::BadPmemAlign(hotplug_size_bytes))?,
+            )
+        };
 
         let cfg = MemoryConfig {
             size: mem_bytes,
@@ -230,27 +233,31 @@ impl TryFrom<MemoryInfo> for MemoryConfig {
     }
 }
 
-/// Builds the file-backed memory configuration for creating a source template VM.
-fn template_memory_config(cfg: &HypervisorConfig) -> Result<MemoryConfig, MemoryConfigError> {
+/// Builds a file-backed guest-memory configuration.
+fn file_backed_memory_config(cfg: &HypervisorConfig) -> Result<MemoryConfig, MemoryConfigError> {
     let mem = cfg.memory_info.clone();
+    let file_backed_memory = cfg
+        .file_backed_memory
+        .as_ref()
+        .ok_or(MemoryConfigError::NoFileBackedMemoryPath)?;
 
     if mem.default_memory == 0 {
         return Err(MemoryConfigError::NoDefaultMemory);
     }
 
-    if cfg.vm_template.memory_path.is_empty() {
-        return Err(MemoryConfigError::NoTemplateMemoryPath);
+    if file_backed_memory.path.is_empty() {
+        return Err(MemoryConfigError::NoFileBackedMemoryPath);
     }
 
-    fs::metadata(&cfg.vm_template.memory_path).map_err(|e| {
-        MemoryConfigError::TemplateMemoryPathNotAccessible(format!(
+    fs::metadata(&file_backed_memory.path).map_err(|e| {
+        MemoryConfigError::FileBackedMemoryPathNotAccessible(format!(
             "{}: {}",
-            cfg.vm_template.memory_path, e
+            file_backed_memory.path, e
         ))
     })?;
 
     if cfg.shared_fs.shared_fs.is_some() {
-        return Err(MemoryConfigError::TemplateRequiresNoSharedFs);
+        return Err(MemoryConfigError::FileBackedMemoryRequiresNoSharedFs);
     }
 
     let mem_bytes = MIB
@@ -259,15 +266,15 @@ fn template_memory_config(cfg: &HypervisorConfig) -> Result<MemoryConfig, Memory
     let zone = MemoryZoneConfig {
         id: "mem0".to_string(),
         size: mem_bytes,
-        file: Some(PathBuf::from(&cfg.vm_template.memory_path)),
-        shared: true,
+        file: Some(PathBuf::from(&file_backed_memory.path)),
+        shared: file_backed_memory.shared,
         prefault: mem.enable_mem_prealloc,
         ..Default::default()
     };
 
     Ok(MemoryConfig {
         size: 0,
-        shared: true,
+        shared: file_backed_memory.shared,
         prefault: mem.enable_mem_prealloc,
         zones: Some(vec![zone]),
         ..Default::default()
@@ -483,7 +490,7 @@ fn get_serial_cfg(debug: bool) -> ConsoleConfig {
     ConsoleConfig {
         file: None,
         mode,
-        iommu: false.into(),
+        iommu: false,
     }
 }
 
@@ -491,7 +498,7 @@ fn get_console_cfg() -> ConsoleConfig {
     ConsoleConfig {
         file: None,
         mode: ConsoleOutputMode::Off,
-        iommu: false.into(),
+        iommu: false,
     }
 }
 
@@ -674,7 +681,7 @@ mod tests {
                 result: ConsoleConfig {
                     file: None,
                     mode: ConsoleOutputMode::Off,
-                    iommu: false.into(),
+                    iommu: false,
                 },
             },
             TestData {
@@ -682,7 +689,7 @@ mod tests {
                 result: ConsoleConfig {
                     file: None,
                     mode: ConsoleOutputMode::Tty,
-                    iommu: false.into(),
+                    iommu: false,
                 },
             },
         ];
@@ -711,7 +718,7 @@ mod tests {
             ConsoleConfig {
                 file: None,
                 mode: ConsoleOutputMode::Off,
-                iommu: false.into(),
+                iommu: false,
             }
         );
     }
@@ -1258,6 +1265,21 @@ mod tests {
                 }),
             },
             TestData {
+                mem_info: MemoryInfo {
+                    default_memory: 1024,
+                    disable_hotplug_memory: true,
+
+                    ..Default::default()
+                },
+                result: Ok(MemoryConfig {
+                    size: 1024_u64 * MIB,
+                    shared: true,
+                    hotplug_size: None,
+
+                    ..Default::default()
+                }),
+            },
+            TestData {
                 mem_info: mem_info_std,
                 result: Ok(mem_cfg_std),
             },
@@ -1287,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn test_template_memory_config() {
+    fn test_file_backed_memory_config() {
         let memory_path =
             std::env::temp_dir().join(format!("kata-clh-template-memory-{}", std::process::id()));
         fs::write(&memory_path, []).unwrap();
@@ -1301,10 +1323,12 @@ mod tests {
             },
             ..Default::default()
         };
-        cfg.vm_template.boot_to_be_template = true;
-        cfg.vm_template.memory_path = memory_path.to_string_lossy().to_string();
+        cfg.file_backed_memory = Some(kata_types::config::hypervisor::FileBackedMemory {
+            path: memory_path.to_string_lossy().to_string(),
+            shared: true,
+        });
 
-        let memory = template_memory_config(&cfg).unwrap();
+        let memory = file_backed_memory_config(&cfg).unwrap();
         let zones = memory.zones.as_ref().unwrap();
 
         assert_eq!(memory.size, 0);
@@ -1371,6 +1395,37 @@ mod tests {
             assert!(result.is_ok(), "{}", msg);
             assert_eq!(&result.unwrap(), d.result.as_ref().unwrap(), "{}", msg);
         }
+    }
+
+    #[test]
+    fn test_vmconfig_rtc_json() {
+        let config = VmConfig {
+            cpus: CpusConfig {
+                max_phys_bits: 46,
+                ..Default::default()
+            },
+            rtc: Some(RtcConfig::default()),
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["rtc"],
+            serde_json::json!({
+                "iommu": false,
+                "id": null,
+                "pci_segment": 0,
+                "pci_device_id": null,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<VmConfig>(json.clone()).unwrap(),
+            config
+        );
+
+        json.as_object_mut().unwrap().remove("rtc");
+        let legacy = serde_json::from_value::<VmConfig>(json).unwrap();
+        assert_eq!(legacy.rtc, None);
+        assert!(serde_json::to_value(legacy).unwrap().get("rtc").is_none());
     }
 
     #[test]
@@ -1449,6 +1504,7 @@ mod tests {
             cpus: cpus_config.clone(),
             memory: mem_config_std.clone(),
             rng: rng_config.clone(),
+            rtc: Some(RtcConfig::default()),
             vsock: Some(valid_vsock.clone()),
 
             // rootfs image specific
@@ -1468,6 +1524,7 @@ mod tests {
             cpus: cpus_config.clone(),
             memory: mem_config_std,
             rng: rng_config.clone(),
+            rtc: Some(RtcConfig::default()),
             vsock: Some(valid_vsock.clone()),
 
             // initrd/initramfs specific

@@ -5,19 +5,29 @@
 //
 
 mod nydus_rootfs;
+mod restored_rootfs;
 mod share_fs_rootfs;
+pub mod snapshot;
 use agent::Storage;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use kata_types::mount::Mount;
 mod block_rootfs;
+mod dm_linear;
 mod erofs_rootfs;
 pub mod virtual_volume;
 
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
+use serde::{Deserialize, Serialize};
 use virtual_volume::{is_kata_virtual_volume, VirtualVolume};
 
-use std::{collections::HashMap, sync::Arc, vec::Vec};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    vec::Vec,
+};
 use tokio::sync::RwLock;
 
 use self::{
@@ -27,10 +37,79 @@ use self::{
 use crate::rootfs::erofs_rootfs::is_erofs_multi_layer;
 use crate::share_fs::{NydusShareFs, ShareFs};
 use oci_spec::runtime as oci;
+pub use restored_rootfs::RestoredRootfsConfig;
 
 const ROOTFS: &str = "rootfs";
 pub const HYBRID_ROOTFS_LOWER_DIR: &str = "rootfs_lower";
 const TYPE_OVERLAY_FS: &str = "overlay";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SnapshotDiskPath {
+    // Path currently referenced by the live CLH configuration.
+    pub live_path: PathBuf,
+    // Path the finalized CLH configuration will use after publication.
+    pub snapshot_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RootfsSnapshotArtifacts {
+    pub cri_name: String,
+    // Current host ID selects the per-container artifact directory.
+    pub source_host_id: String,
+    // Stable guest ID survives host rekeying in recursive snapshots.
+    pub snapshot_guest_id: String,
+    pub readonly_disk: SnapshotDiskPath,
+    pub writable_disk: Option<SnapshotDiskPath>,
+    pub files: Vec<PathBuf>,
+}
+
+fn canonicalize_shared_readonly_artifacts(
+    artifacts: &mut [RootfsSnapshotArtifacts],
+    staging: &Path,
+    final_destination: &Path,
+) -> Result<()> {
+    let mut canonical_paths = HashMap::<PathBuf, PathBuf>::new();
+
+    for artifact in artifacts {
+        let Some(canonical_path) = canonical_paths.get(&artifact.readonly_disk.live_path) else {
+            canonical_paths.insert(
+                artifact.readonly_disk.live_path.clone(),
+                artifact.readonly_disk.snapshot_path.clone(),
+            );
+            continue;
+        };
+
+        let writable_path = artifact
+            .writable_disk
+            .as_ref()
+            .map(|disk| disk.snapshot_path.as_path());
+        let mut duplicate_files = HashSet::new();
+        for path in &artifact.files {
+            let relative = path.strip_prefix(staging).with_context(|| {
+                format!(
+                    "snapshot artifact {} is outside staging directory {}",
+                    path.display(),
+                    staging.display()
+                )
+            })?;
+            let published = final_destination.join(relative);
+            if writable_path != Some(published.as_path()) {
+                duplicate_files.insert(path.clone());
+            }
+        }
+
+        for path in &duplicate_files {
+            fs::remove_file(path)
+                .with_context(|| format!("remove duplicate snapshot file {}", path.display()))?;
+        }
+        artifact
+            .files
+            .retain(|path| !duplicate_files.contains(path));
+        artifact.readonly_disk.snapshot_path = canonical_path.clone();
+    }
+
+    Ok(())
+}
 
 #[async_trait]
 pub trait Rootfs: Send + Sync {
@@ -39,6 +118,25 @@ pub trait Rootfs: Send + Sync {
     async fn get_storage(&self) -> Option<Vec<Storage>>;
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()>;
     async fn get_device_ids(&self) -> Result<Vec<String>>;
+    fn restored_cri_name(&self) -> Option<&str> {
+        None
+    }
+    async fn rebind_restored(&self, _target_id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn snapshot_host_id(&self) -> Option<String> {
+        None
+    }
+    async fn snapshot_artifacts(
+        &self,
+        _staging: &std::path::Path,
+        _final_destination: &std::path::Path,
+    ) -> Result<Option<RootfsSnapshotArtifacts>> {
+        Err(anyhow!(
+            "snapshot artifacts are not supported for rootfs implementation {}",
+            std::any::type_name::<Self>()
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +174,7 @@ impl RootFsResource {
         bundle_path: &str,
         rootfs_mounts: &[Mount],
         annotations: &HashMap<String, String>,
+        cri_name: &str,
     ) -> Result<Arc<dyn Rootfs>> {
         match rootfs_mounts {
             // if rootfs_mounts is empty
@@ -103,10 +202,17 @@ impl RootFsResource {
                     rootfs_mounts.len()
                 );
 
-                let multi_layer =
-                    ErofsMultiLayerRootfs::new(device_manager, sid, cid, rootfs_mounts, share_fs)
-                        .await
-                        .context("new multi-layer erofs rootfs")?;
+                let multi_layer = ErofsMultiLayerRootfs::new(
+                    device_manager,
+                    sid,
+                    cid,
+                    cri_name,
+                    rootfs_mounts,
+                    share_fs,
+                    h.requires_raw_block_devices(),
+                )
+                .await
+                .context("new multi-layer erofs rootfs")?;
 
                 let ret = Arc::new(multi_layer);
                 let mut inner = self.inner.write().await;
@@ -192,6 +298,86 @@ impl RootFsResource {
             );
         }
     }
+
+    pub async fn snapshot_artifacts(
+        &self,
+        staging: &Path,
+        final_destination: &Path,
+        active_host_ids: &HashSet<String>,
+    ) -> Result<Vec<RootfsSnapshotArtifacts>> {
+        let inner = self.inner.read().await;
+        let mut artifacts = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        for rootfs in &inner.rootfs {
+            if let Some(host_id) = rootfs.snapshot_host_id().await {
+                if !active_host_ids.contains(&host_id) {
+                    continue;
+                }
+            }
+            if let Some(snapshot) = rootfs
+                .snapshot_artifacts(staging, final_destination)
+                .await?
+            {
+                if !names.insert(snapshot.cri_name.clone()) {
+                    return Err(anyhow!(
+                        "duplicate CRI container name in snapshot: {}",
+                        snapshot.cri_name
+                    ));
+                }
+                artifacts.push(snapshot);
+            }
+        }
+        canonicalize_shared_readonly_artifacts(&mut artifacts, staging, final_destination)?;
+        Ok(artifacts)
+    }
+
+    pub async fn register_restored(&self, configs: Vec<RestoredRootfsConfig>) -> Result<()> {
+        let restored = restored_rootfs::RestoredRootfs::from_configs(configs)?;
+        self.inner.write().await.rootfs.extend(
+            restored
+                .into_iter()
+                .map(|rootfs| Arc::new(rootfs) as Arc<dyn Rootfs>),
+        );
+        Ok(())
+    }
+
+    pub async fn rebind_restored(&self, cri_name: &str, target_id: &str) -> Result<()> {
+        let inner = self.inner.read().await;
+        let matches = inner
+            .rootfs
+            .iter()
+            .filter(|rootfs| rootfs.restored_cri_name() == Some(cri_name))
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(anyhow!(
+                "expected one restored rootfs for {cri_name}, found {}",
+                matches.len()
+            ));
+        }
+        matches[0].rebind_restored(target_id).await
+    }
+
+    pub async fn cleanup_restored(
+        &self,
+        host_id: &str,
+        device_manager: &RwLock<DeviceManager>,
+    ) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        let mut match_index = None;
+        for (index, rootfs) in inner.rootfs.iter().enumerate() {
+            if rootfs.restored_cri_name().is_some()
+                && rootfs.snapshot_host_id().await.as_deref() == Some(host_id)
+                && match_index.replace(index).is_some()
+            {
+                return Err(anyhow!("multiple restored rootfs entries for {host_id}"));
+            }
+        }
+        let index =
+            match_index.ok_or_else(|| anyhow!("restored rootfs is unavailable for {host_id}"))?;
+        inner.rootfs[index].cleanup(device_manager).await?;
+        inner.rootfs.remove(index);
+        Ok(())
+    }
 }
 
 fn is_single_layer_rootfs(rootfs_mounts: &[Mount]) -> bool {
@@ -203,4 +389,160 @@ pub fn is_guest_pull_volume(
     m: &kata_types::mount::Mount,
 ) -> bool {
     share_fs.is_none() && is_kata_virtual_volume(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    struct TestRootfs {
+        host_id: Option<String>,
+        snapshot: Option<RootfsSnapshotArtifacts>,
+    }
+
+    #[async_trait]
+    impl Rootfs for TestRootfs {
+        async fn get_guest_rootfs_path(&self) -> Result<String> {
+            Ok("/rootfs".to_string())
+        }
+
+        async fn get_rootfs_mount(&self) -> Result<Vec<oci::Mount>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_storage(&self) -> Option<Vec<Storage>> {
+            None
+        }
+
+        async fn cleanup(&self, _device_manager: &RwLock<DeviceManager>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_device_ids(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        async fn snapshot_host_id(&self) -> Option<String> {
+            self.host_id.clone()
+        }
+
+        async fn snapshot_artifacts(
+            &self,
+            _staging: &Path,
+            _final_destination: &Path,
+        ) -> Result<Option<RootfsSnapshotArtifacts>> {
+            Ok(self.snapshot.clone())
+        }
+    }
+
+    fn snapshot_artifact(name: &str, host_id: &str) -> RootfsSnapshotArtifacts {
+        RootfsSnapshotArtifacts {
+            cri_name: name.to_string(),
+            source_host_id: host_id.to_string(),
+            snapshot_guest_id: format!("guest-{host_id}"),
+            readonly_disk: SnapshotDiskPath {
+                live_path: PathBuf::from(format!("/live/{host_id}.img")),
+                snapshot_path: PathBuf::from(format!("/snapshot/{host_id}.img")),
+            },
+            writable_disk: None,
+            files: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_artifacts_skips_inactive_host_ids() {
+        let resource = RootFsResource {
+            inner: Arc::new(RwLock::new(RootFsResourceInner {
+                rootfs: vec![
+                    Arc::new(TestRootfs {
+                        host_id: Some("active".to_string()),
+                        snapshot: Some(snapshot_artifact("active-cri", "active")),
+                    }),
+                    Arc::new(TestRootfs {
+                        host_id: Some("inactive".to_string()),
+                        snapshot: Some(snapshot_artifact("inactive-cri", "inactive")),
+                    }),
+                    Arc::new(TestRootfs {
+                        host_id: None,
+                        snapshot: Some(snapshot_artifact("anonymous-cri", "anonymous")),
+                    }),
+                ],
+            })),
+        };
+        let active_host_ids = HashSet::from(["active".to_string()]);
+
+        let artifacts = resource
+            .snapshot_artifacts(
+                Path::new("/tmp/staging"),
+                Path::new("/tmp/final"),
+                &active_host_ids,
+            )
+            .await
+            .unwrap();
+
+        let names = artifacts
+            .into_iter()
+            .map(|artifact| artifact.cri_name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["active-cri".to_string(), "anonymous-cri".to_string()]
+        );
+    }
+
+    #[test]
+    fn canonicalizes_shared_readonly_artifacts() {
+        let staging = tempfile::tempdir().unwrap();
+        let published = tempfile::tempdir().unwrap();
+        let mut artifacts = Vec::new();
+
+        for (name, host_id) in [("first", "host-first"), ("second", "host-second")] {
+            let directory = staging.path().join("containers").join(host_id);
+            fs::create_dir_all(&directory).unwrap();
+            let readonly = directory.join("lower-0000.erofs");
+            let writable = directory.join("rwlayer.img");
+            fs::write(&readonly, b"shared").unwrap();
+            fs::write(&writable, name).unwrap();
+            artifacts.push(RootfsSnapshotArtifacts {
+                cri_name: name.to_string(),
+                source_host_id: host_id.to_string(),
+                snapshot_guest_id: format!("guest-{name}"),
+                readonly_disk: SnapshotDiskPath {
+                    live_path: "/live/shared.erofs".into(),
+                    snapshot_path: published
+                        .path()
+                        .join("containers")
+                        .join(host_id)
+                        .join("lower-0000.erofs"),
+                },
+                writable_disk: Some(SnapshotDiskPath {
+                    live_path: PathBuf::from(format!("/live/{host_id}.img")),
+                    snapshot_path: published
+                        .path()
+                        .join("containers")
+                        .join(host_id)
+                        .join("rwlayer.img"),
+                }),
+                files: vec![readonly, writable],
+            });
+        }
+
+        canonicalize_shared_readonly_artifacts(&mut artifacts, staging.path(), published.path())
+            .unwrap();
+
+        assert_eq!(
+            artifacts[1].readonly_disk.snapshot_path,
+            artifacts[0].readonly_disk.snapshot_path
+        );
+        assert!(artifacts[0].files[0].is_file());
+        assert!(artifacts[0].files[1].is_file());
+        assert_eq!(artifacts[1].files.len(), 1);
+        assert_eq!(artifacts[1].files[0].file_name().unwrap(), "rwlayer.img");
+        assert!(artifacts[1].files[0].is_file());
+        assert!(!staging
+            .path()
+            .join("containers/host-second/lower-0000.erofs")
+            .exists());
+    }
 }

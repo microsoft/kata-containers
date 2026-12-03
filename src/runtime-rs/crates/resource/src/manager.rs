@@ -4,14 +4,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agent::{Agent, Storage};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
-use hypervisor::Hypervisor;
+use hypervisor::{Hypervisor, RestoreNetworkConfig};
 use kata_types::config::TomlConfig;
 use kata_types::mount::Mount;
 use oci::{Linux, LinuxResources};
@@ -115,6 +115,34 @@ impl ResourceManager {
         inner.network_pending_attach()
     }
 
+    pub async fn prepare_restore_network(
+        &self,
+        network_config: NetworkConfig,
+        saved_device_id: String,
+        saved_tap_queue_count: usize,
+    ) -> Result<RestoreNetworkConfig> {
+        self.inner
+            .write()
+            .await
+            .prepare_restore_network(network_config, saved_device_id, saved_tap_queue_count)
+            .await
+    }
+
+    pub async fn restore_network_identity(&self) -> Result<(agent::Interface, Vec<agent::Route>)> {
+        self.inner.read().await.restore_network_identity().await
+    }
+
+    pub async fn activate_restore_network(&self) -> Result<()> {
+        self.inner.read().await.activate_restore_network().await
+    }
+
+    pub async fn refresh_restore_mounts(
+        &self,
+        mounts: &[(std::path::PathBuf, String)],
+    ) -> Result<()> {
+        self.inner.read().await.refresh_restore_mounts(mounts).await
+    }
+
     #[instrument]
     pub async fn setup_after_start_vm(&self) -> Result<()> {
         let mut inner = self.inner.write().await;
@@ -205,6 +233,7 @@ impl ResourceManager {
     pub async fn handler_rootfs(
         &self,
         cid: &str,
+        cri_name: &str,
         root: &oci::Root,
         bundle_path: &str,
         rootfs_mounts: &[Mount],
@@ -212,7 +241,7 @@ impl ResourceManager {
     ) -> Result<Arc<dyn Rootfs>> {
         let inner = self.inner.read().await;
         inner
-            .handler_rootfs(cid, root, bundle_path, rootfs_mounts, annotations)
+            .handler_rootfs(cid, cri_name, root, bundle_path, rootfs_mounts, annotations)
             .await
     }
 
@@ -252,6 +281,49 @@ impl ResourceManager {
     pub async fn dump(&self) {
         let inner = self.inner.read().await;
         inner.dump().await
+    }
+
+    pub async fn snapshot_rootfs_artifacts(
+        &self,
+        staging: &std::path::Path,
+        final_destination: &std::path::Path,
+        active_host_ids: &HashSet<String>,
+    ) -> Result<Vec<crate::rootfs::RootfsSnapshotArtifacts>> {
+        let inner = self.inner.read().await;
+        inner
+            .rootfs_resource
+            .snapshot_artifacts(staging, final_destination, active_host_ids)
+            .await
+    }
+
+    pub async fn register_restored_rootfs(
+        &self,
+        configs: Vec<crate::rootfs::RestoredRootfsConfig>,
+    ) -> Result<()> {
+        self.inner
+            .read()
+            .await
+            .rootfs_resource
+            .register_restored(configs)
+            .await
+    }
+
+    pub async fn rebind_restored_rootfs(&self, cri_name: &str, target_id: &str) -> Result<()> {
+        self.inner
+            .read()
+            .await
+            .rootfs_resource
+            .rebind_restored(cri_name, target_id)
+            .await
+    }
+
+    pub async fn cleanup_restored_rootfs(&self, host_id: &str) -> Result<()> {
+        let device_manager = self.get_device_manager().await;
+        let inner = self.inner.read().await;
+        inner
+            .rootfs_resource
+            .cleanup_restored(host_id, &device_manager)
+            .await
     }
 
     pub async fn update_linux_resource(
