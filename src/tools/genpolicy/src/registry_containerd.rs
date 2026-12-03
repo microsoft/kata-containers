@@ -7,7 +7,8 @@
 #![allow(non_snake_case)]
 use crate::layers_cache::ImageLayersCache;
 use crate::registry::{
-    get_users_from_decompressed_layer, Container, DockerConfigLayer, ImageLayer, WHITEOUT_MARKER,
+    decompress_gzip_layer, get_users_from_decompressed_layer, Container, DockerConfigLayer,
+    ImageLayer, WHITEOUT_MARKER,
 };
 use crate::utils::Config;
 
@@ -17,7 +18,7 @@ use docker_credential::{CredentialRetrievalError, DockerCredential};
 use k8s_cri::v1::{image_service_client::ImageServiceClient, AuthConfig};
 use log::{debug, info, warn};
 use oci_client::Reference;
-use std::{collections::HashMap, convert::TryFrom, io::Write, path::Path};
+use std::{collections::HashMap, convert::TryFrom, path::Path};
 use tokio::{
     io,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -68,10 +69,15 @@ impl Container {
         let mut passwd = String::new();
         let mut group = String::new();
 
-        let image_layers =
-            get_image_layers(&config.layers_cache, &manifest, &config_layer, &ctrd_client)
-                .await
-                .unwrap();
+        let image_layers = get_image_layers(
+            &config.layers_cache,
+            &manifest,
+            &config_layer,
+            &ctrd_client,
+            crate::registry::derive_verity_hashes(config),
+        )
+        .await
+        .unwrap();
 
         // Find the last layer with an /etc/* file, respecting whiteouts.
         info!("Parsing users and groups in image layers");
@@ -94,6 +100,7 @@ impl Container {
             config_layer,
             passwd,
             group,
+            image_layers,
         })
     }
 }
@@ -281,6 +288,7 @@ pub async fn get_image_layers(
     manifest: &serde_json::Value,
     config_layer: &DockerConfigLayer,
     client: &containerd_client::Client,
+    derive_verity: bool,
 ) -> Result<Vec<ImageLayer>> {
     let mut layer_index = 0;
     let mut layersVec = Vec::new();
@@ -289,15 +297,18 @@ pub async fn get_image_layers(
 
     for layer in layers {
         let layer_media_type = layer["mediaType"].as_str().unwrap();
-        if layer_media_type.eq("application/vnd.docker.image.rootfs.diff.tar.gzip")
-            || layer_media_type.eq("application/vnd.oci.image.layer.v1.tar+gzip")
-        {
+        if crate::registry::is_readable_layer(
+            layer_media_type,
+            layer["digest"].as_str().unwrap(),
+            derive_verity,
+        )? {
             if layer_index < config_layer.rootfs.diff_ids.len() {
                 let mut imageLayer = get_users_from_layer(
                     layers_cache,
                     layer["digest"].as_str().unwrap(),
                     client,
                     &config_layer.rootfs.diff_ids[layer_index].clone(),
+                    derive_verity,
                 )
                 .await?;
                 imageLayer.diff_id = config_layer.rootfs.diff_ids[layer_index].clone();
@@ -317,8 +328,14 @@ async fn get_users_from_layer(
     layer_digest: &str,
     client: &containerd_client::Client,
     diff_id: &str,
+    derive_verity: bool,
 ) -> Result<ImageLayer> {
-    if let Some(layer) = layers_cache.get_layer(diff_id) {
+    let cached = if derive_verity {
+        layers_cache.get_verity_layer(diff_id, layer_digest)
+    } else {
+        layers_cache.get_layer(diff_id)
+    };
+    if let Some(layer) = cached {
         info!("Using cache file");
         return Ok(layer);
     }
@@ -344,6 +361,15 @@ async fn get_users_from_layer(
         ));
     }
 
+    let (verity_hash, verity_hash_offset) =
+        match crate::registry::get_verity_hash(&decompressed_path, layer_digest, derive_verity) {
+            Ok(verity) => verity,
+            Err(e) => {
+                temp_dir.close()?;
+                return Err(e);
+            }
+        };
+
     match get_users_from_decompressed_layer(&decompressed_path) {
         Err(e) => {
             temp_dir.close()?;
@@ -354,6 +380,13 @@ async fn get_users_from_layer(
                 diff_id: diff_id.to_string(),
                 passwd,
                 group,
+                verity_hash,
+                verity_hash_offset,
+                verity_layer_digest: if derive_verity {
+                    layer_digest.to_string()
+                } else {
+                    String::new()
+                },
             };
             layers_cache.insert_layer(&layer);
             Ok(layer)
@@ -396,16 +429,5 @@ async fn create_decompressed_layer_file(
         .await
         .map_err(|e| anyhow!(e))
         .expect("Failed to flush file");
-    let compressed_file = std::fs::File::open(compressed_path).map_err(|e| anyhow!(e))?;
-    let mut decompressed_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(decompressed_path)?;
-    let mut gz_decoder = flate2::read::GzDecoder::new(compressed_file);
-    std::io::copy(&mut gz_decoder, &mut decompressed_file).map_err(|e| anyhow!(e))?;
-
-    decompressed_file.flush().map_err(|e| anyhow!(e))?;
-    Ok(())
+    decompress_gzip_layer(compressed_path, decompressed_path)
 }
