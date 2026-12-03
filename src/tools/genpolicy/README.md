@@ -55,8 +55,9 @@ You can pass a **directory** to `-j` instead of a single file. In that case `gen
 
 # Image layer verification
 
-With `common.image_layer_verification` set to `host-erofs-dm-verity`, the
-policy binds each container image layer to the dm-verity root hash of the EROFS
+With `common.image_layer_verification` set to `host-erofs-dm-verity`, as in the
+[`10-openvmm-snp-drop-in.json`](drop-in-examples/10-openvmm-snp-drop-in.json) example,
+the policy binds each container image layer to the dm-verity root hash of the EROFS
 image that the host's containerd EROFS snapshotter presents for it. `genpolicy`
 rebuilds every layer's EROFS image the way containerd does and computes its root
 hash, so the system running `genpolicy` needs:
