@@ -87,6 +87,10 @@ pub trait K8sResource {
         panic!("Unsupported");
     }
 
+    fn get_pod_spec(&self) -> Option<&pod::PodSpec> {
+        None
+    }
+
     fn get_containers(&self) -> &Vec<pod::Container> {
         panic!("Unsupported");
     }

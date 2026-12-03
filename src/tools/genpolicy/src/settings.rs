@@ -27,6 +27,11 @@ pub struct Settings {
     pub request_defaults: policy::RequestDefaults,
     pub common: policy::CommonData,
     pub mount_destinations: Vec<String>,
+    /// Destinations of the settings mounts that the host sends without a
+    /// source, because the agent creates their source files. This applies
+    /// to runtime-rs without a shared filesystem.
+    #[serde(default)]
+    pub guest_file_mounts: Vec<String>,
     pub sandbox: policy::SandboxData,
 }
 

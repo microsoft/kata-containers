@@ -249,6 +249,12 @@
         "/var/run/secrets/kubernetes.io/serviceaccount",
         "/var/run/secrets/azure/tokens"
     ],
+    "guest_file_mounts": [
+        "/etc/hosts",
+        "/dev/termination-log",
+        "/etc/hostname",
+        "/etc/resolv.conf"
+    ],
     "sandbox": {
         "storages": [
             {
@@ -266,7 +272,19 @@
                 "mount_point": "/run/kata-containers/sandbox/shm",
                 "fs_group": null
             }
-        ]
+        ],
+        "hosts": {
+            "header": [
+                "# Kubernetes-managed hosts file.",
+                "127.0.0.1\tlocalhost",
+                "::1\tlocalhost ip6-localhost ip6-loopback",
+                "fe00::0\tip6-localnet",
+                "fe00::0\tip6-mcastprefix",
+                "fe00::1\tip6-allnodes",
+                "fe00::2\tip6-allrouters"
+            ],
+            "cluster_domain": "cluster.local"
+        }
     },
     "common": {
         "cpath": "/run/kata-containers/shared/containers(?:/passthrough)?",

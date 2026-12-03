@@ -19,7 +19,8 @@ mod tests {
     use json_patch::{patch, Patch};
     use protocols::agent::{
         AddARPNeighborsRequest, CreateContainerRequest, CreateSandboxRequest, ExecProcessRequest,
-        RemoveContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest,
+        RemoveContainerRequest, SetSandboxHostsRequest, UpdateInterfaceRequest,
+        UpdateRoutesRequest,
     };
     use serde::{Deserialize, Serialize};
 
@@ -90,6 +91,7 @@ mod tests {
         CreateSandboxRequest(CreateSandboxRequest),
         ExecProcessRequest(ExecProcessRequest),
         RemoveContainerRequest(RemoveContainerRequest),
+        SetSandboxHostsRequest(SetSandboxHostsRequest),
         UpdateInterfaceRequest(UpdateInterfaceRequest),
         UpdateRoutesRequest(UpdateRoutesRequest),
         AddARPNeighborsRequest(AddARPNeighborsRequest),
@@ -103,6 +105,7 @@ mod tests {
                 TestRequest::CreateSandboxRequest(_) => write!(f, "CreateSandboxRequest"),
                 TestRequest::ExecProcessRequest(_) => write!(f, "ExecProcessRequest"),
                 TestRequest::RemoveContainerRequest(_) => write!(f, "RemoveContainerRequest"),
+                TestRequest::SetSandboxHostsRequest(_) => write!(f, "SetSandboxHostsRequest"),
                 TestRequest::UpdateInterfaceRequest(_) => write!(f, "UpdateInterfaceRequest"),
                 TestRequest::UpdateRoutesRequest(_) => write!(f, "UpdateRoutesRequest"),
                 TestRequest::AddARPNeighborsRequest(_) => write!(f, "AddARPNeighborsRequest"),
@@ -425,6 +428,11 @@ mod tests {
     #[tokio::test]
     async fn test_state_create_container() {
         runtests("state/createcontainer").await;
+    }
+
+    #[tokio::test]
+    async fn test_state_set_sandbox_hosts() {
+        runtests("state/setsandboxhosts").await;
     }
 
     #[tokio::test]

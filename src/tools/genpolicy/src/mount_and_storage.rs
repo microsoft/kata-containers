@@ -48,6 +48,14 @@ pub fn get_policy_mounts(
             let mut mount = s_mount.clone();
             adjust_termination_path(&mut mount, yaml_container);
 
+            if mount.source.is_empty()
+                && mount.type_.eq("bind")
+                && settings.guest_file_mounts.contains(&s_mount.destination)
+            {
+                // The agent picks the source of these mounts.
+                mount.source = "^$".to_string();
+            }
+
             if mount.source.is_empty() && mount.type_.eq("bind") {
                 if let Some(file_name) = Path::new(&mount.destination).file_name() {
                     if let Some(file_name) = file_name.to_str() {
