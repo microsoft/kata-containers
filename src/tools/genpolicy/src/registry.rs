@@ -668,6 +668,12 @@ async fn create_decompressed_layer_file(
     file.flush().await.map_err(|e| anyhow!(e))?;
 
     info!("create_decompressed_layer_file: decompressing layer");
+    decompress_gzip_layer(compressed_path, decompressed_path)
+}
+
+/// Decompresses a gzip layer, reading every gzip member as containerd does: a layer
+/// may be several concatenated members, e.g. eStargz has one per file.
+pub fn decompress_gzip_layer(compressed_path: &Path, decompressed_path: &Path) -> Result<()> {
     let compressed_file = std::fs::File::open(compressed_path).map_err(|e| anyhow!(e))?;
     let mut decompressed_file = std::fs::OpenOptions::new()
         .read(true)
@@ -675,7 +681,7 @@ async fn create_decompressed_layer_file(
         .create(true)
         .truncate(true)
         .open(decompressed_path)?;
-    let mut gz_decoder = flate2::read::GzDecoder::new(compressed_file);
+    let mut gz_decoder = flate2::read::MultiGzDecoder::new(compressed_file);
     std::io::copy(&mut gz_decoder, &mut decompressed_file).map_err(|e| anyhow!(e))?;
 
     decompressed_file.flush().map_err(|e| anyhow!(e))?;
@@ -971,6 +977,47 @@ mod tests {
         assert!(!container_with_image_user("").has_configured_user());
         assert!(container_with_image_user("0").has_configured_user());
         assert!(container_with_image_user("65535:65535").has_configured_user());
+    }
+
+    #[test]
+    fn decompresses_every_gzip_member_of_a_layer() {
+        use std::io::Write;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let tar_path = temp_dir.path().join("layer.tar");
+        let passwd = "root:x:0:0:root:/root:/bin/sh\n";
+        create_tar_layer(&tar_path, &[("bin/sh", "#!"), ("etc/passwd", passwd)]);
+        let tar = std::fs::read(&tar_path).unwrap();
+
+        // A single member, and one member per tar entry like eStargz: the first entry
+        // is a 512-byte header and one 512-byte data block.
+        for members in [vec![&tar[..]], vec![&tar[..1024], &tar[1024..]]] {
+            let mut compressed = Vec::new();
+            for member in &members {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(member).unwrap();
+                compressed.extend(encoder.finish().unwrap());
+            }
+            let compressed_path = temp_dir.path().join("layer.tar.gz");
+            std::fs::write(&compressed_path, compressed).unwrap();
+
+            let decompressed_path = temp_dir.path().join("decompressed.tar");
+            decompress_gzip_layer(&compressed_path, &decompressed_path).unwrap();
+
+            assert_eq!(
+                std::fs::read(&decompressed_path).unwrap(),
+                tar,
+                "{} members",
+                members.len()
+            );
+            assert_eq!(
+                get_users_from_decompressed_layer(&decompressed_path)
+                    .unwrap()
+                    .0,
+                passwd
+            );
+        }
     }
 
     #[test]
