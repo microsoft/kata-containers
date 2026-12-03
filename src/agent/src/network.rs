@@ -9,7 +9,7 @@ use slog::Logger;
 use std::fs;
 use std::path;
 
-const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
+pub(crate) const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
 const GUEST_DNS_FILE: &str = "/etc/resolv.conf";
 
 // Network describes a sandbox network, includings its dns
@@ -49,17 +49,8 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
         return Ok(());
     }
 
-    let attr = fs::metadata(dst);
-    if attr.is_err() {
-        // not exists or other errors that we could not use it anymore.
-        return Ok(());
-    }
-
-    if attr.unwrap().is_dir() {
-        return Err(anyhow!("{} is a directory", dst));
-    }
-
-    // write DNS to file
+    // write DNS to file. Containers can bind mount this file even when the
+    // guest has no /etc/resolv.conf to bind mount it over.
     let content = dns_list
         .iter()
         .map(|x| x.trim())
@@ -72,6 +63,16 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
         fs::create_dir_all(p)?;
     }
     fs::write(src, content)?;
+
+    let attr = fs::metadata(dst);
+    if attr.is_err() {
+        // not exists or other errors that we could not use it anymore.
+        return Ok(());
+    }
+
+    if attr.unwrap().is_dir() {
+        return Err(anyhow!("{} is a directory", dst));
+    }
 
     // bind mount to /etc/resolv.conf
     mount::mount(Some(src), dst, Some("bind"), MsFlags::MS_BIND, None::<&str>)

@@ -79,6 +79,7 @@ use crate::device::{
     update_env_pci,
 };
 use crate::features::get_build_features;
+use crate::guest_files::{setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
@@ -351,6 +352,10 @@ impl AgentService {
         cdh_handler_sealed_secrets(&mut oci)
             .await
             .map_err(|e| anyhow!("failed to handle sealed secrets: {}", e))?;
+
+        // Before setup_bundle saves the spec, so that the guest file sources
+        // are the ones that both rustjail and GetDiagnosticData use.
+        setup_guest_file_mounts(&Path::new(CONTAINER_BASE).join(&cid), &mut oci)?;
 
         let mut s = self.sandbox.lock().await;
         s.container_mounts.insert(cid.clone(), m);
@@ -1581,6 +1586,7 @@ impl agent_ttrpc::AgentService for AgentService {
             }
         }
 
+        setup_guest_hostname(&req.hostname).map_ttrpc_err(same)?;
         setup_guest_dns(sl(), &req.dns).map_ttrpc_err(same)?;
         {
             let mut s = self.sandbox.lock().await;
@@ -1590,6 +1596,34 @@ impl agent_ttrpc::AgentService for AgentService {
         }
 
         policy_state.commit().await?;
+        Ok(Empty::new())
+    }
+
+    async fn set_sandbox_hosts(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::SetSandboxHostsRequest,
+    ) -> ttrpc::Result<Empty> {
+        trace_rpc_call!(ctx, "set_sandbox_hosts", req);
+        is_allowed(&req).await?;
+
+        let mut s = self.sandbox.lock().await;
+        match &s.hosts {
+            // The runtime sends the hosts file for each container, and it
+            // has to be the same each time.
+            Some(hosts) if *hosts == req.hosts => {}
+            Some(_) => {
+                return Err(ttrpc_error(
+                    ttrpc::Code::INVALID_ARGUMENT,
+                    "the sandbox hosts file cannot be changed",
+                ))
+            }
+            None => {
+                setup_guest_hosts(&req.hosts).map_ttrpc_err(same)?;
+                s.hosts = Some(req.hosts);
+            }
+        }
+
         Ok(Empty::new())
     }
 
@@ -2738,7 +2772,6 @@ async fn cdh_handler_sealed_secrets(oci: &mut Spec) -> Result<()> {
 
     for m in mounts.iter_mut() {
         let Some(source_path) = m.source().as_ref().and_then(|p| p.to_str()) else {
-            warn!(sl(), "Mount source is None or invalid");
             continue;
         };
 
