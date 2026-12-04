@@ -80,6 +80,7 @@ use crate::device::{
 };
 use crate::features::get_build_features;
 use crate::guest_files::{setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts};
+use crate::guest_volumes::{is_guest_volume, setup_guest_volumes};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
@@ -343,9 +344,12 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
+        let mut storages = req.storages.clone();
+        setup_guest_volumes(&cid, &mut storages, &mut oci)?;
+
         let m = add_storages(
             sl(),
-            req.storages.clone(),
+            storages,
             &self.sandbox,
             Some(req.container_id),
             is_pod_sandbox,
@@ -360,12 +364,18 @@ impl AgentService {
         // The unsealed secrets must not outlive a failed create.
         let unsealed_guard = scopeguard::guard(cid.clone(), |cid| remove_unsealed_dirs(&cid));
 
-        // Handle sealed secrets after storage is mounted
-        cdh_handler_sealed_secrets(&cid, &mut oci)
-            .await
-            .map_err(|e| anyhow!("failed to handle sealed secrets: {}", e))?;
-
         s.container_mounts.insert(cid.clone(), m);
+
+        // Handle sealed secrets after storage is mounted.
+        if let Err(err) = cdh_handler_sealed_secrets(&cid, &mut oci).await {
+            if let Err(cleanup_err) = remove_container_resources(&mut s, &cid).await {
+                error!(
+                    sl(),
+                    "failed to clean up storage after unsealing error: {cleanup_err:#}"
+                );
+            }
+            return Err(err).context("failed to handle sealed secrets");
+        }
 
         if use_sandbox_pidns {
             s.ensure_shared_pidns().await?;
@@ -2698,6 +2708,10 @@ fn is_sealed_secret_path(source_path: &str) -> bool {
         "hosts",
         "serviceaccount",
     ];
+
+    if is_guest_volume(source_path) {
+        return true;
+    }
 
     // Ensure the path starts with the base path and does not end with any excluded suffix
     source_path.starts_with(base_path)

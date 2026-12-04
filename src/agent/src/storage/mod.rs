@@ -485,6 +485,9 @@ struct MountRollback {
     verity_device: Option<String>,
 }
 
+/// Options consumed by the agent rather than by mount(2).
+pub(crate) const X_KATA_PREFIX: &str = "X-kata.";
+
 impl MountRollback {
     fn rollback(self) {
         if let Some(path) = self.path {

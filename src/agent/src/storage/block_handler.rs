@@ -30,15 +30,17 @@ use crate::device::block_device_handler::{
 };
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
+#[cfg(feature = "devicemapper")]
+use crate::guest_volumes::{check_guest_volume_tree, is_guest_volume};
 use crate::storage::multi_layer_erofs::is_dmverity_enabled;
 #[cfg(feature = "devicemapper")]
 use crate::storage::multi_layer_erofs::parse_dmverity_options;
-#[cfg(feature = "devicemapper")]
-use crate::storage::StorageDeviceGeneric;
 use crate::storage::{
     common_storage_handler, mount_rollback_guard, new_device, set_ownership, MountGuard,
     StorageContext, StorageHandler,
 };
+#[cfg(feature = "devicemapper")]
+use crate::storage::{StorageDeviceGeneric, X_KATA_PREFIX};
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{create_dmverity_device, destroy_partition_dmverity_device};
 use slog::Logger;
@@ -47,9 +49,6 @@ use std::str::FromStr;
 
 const EPHEMERAL_ENCRYPTION_DRIVER_OPTION: &str = "encryption_key=ephemeral";
 
-/// Marks options meant for the agent rather than for mount(2).
-#[cfg(feature = "devicemapper")]
-const X_KATA_PREFIX: &str = "X-kata.";
 const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
@@ -141,24 +140,28 @@ async fn mount_verified(
         verified.options.push("ro".to_string());
     }
 
-    match common_storage_handler(logger, &verified) {
-        Ok(mut mount) => {
-            mount.verity_device = Some(verity_device.clone());
-            *rollback = Some(mount);
-            Ok(Arc::new(VerityStorageDevice {
-                inner: StorageDeviceGeneric::new(verified.mount_point),
-                verity_device,
-                logger: logger.clone(),
-            }))
-        }
+    let mut mount = match common_storage_handler(logger, &verified) {
+        Ok(mount) => mount,
         Err(e) => {
             if let Err(err) = destroy_partition_dmverity_device(&verity_device, logger) {
                 error!(logger, "failed to roll back dm-verity device";
                     "device" => &verity_device, "error" => ?err);
             }
-            Err(e)
+            return Err(e);
         }
+    };
+    mount.verity_device = Some(verity_device.clone());
+
+    if is_guest_volume(&storage.mount_point) {
+        check_guest_volume_tree(Path::new(&storage.mount_point))?;
     }
+
+    *rollback = Some(mount);
+    Ok(Arc::new(VerityStorageDevice {
+        inner: StorageDeviceGeneric::new(verified.mount_point),
+        verity_device,
+        logger: logger.clone(),
+    }))
 }
 
 /// Refusing is the point: mounting the image unverified would quietly give

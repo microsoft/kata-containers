@@ -24,6 +24,7 @@ use safe_path::scoped_join;
 use std::fs;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, MetadataExt};
 use std::path::Path;
 use std::path::PathBuf;
@@ -220,9 +221,16 @@ pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
 
     // Resolved up front so a volume with nothing sealed costs only the read.
     let mut entries = Vec::new();
+    let mut subdirectories = Vec::new();
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let entry_type = entry.file_type()?;
+        // Kubelet's atomic writer keeps its payload in directories whose
+        // names start with "..", which the links next to them point into.
+        if entry_type.is_dir() && !entry.file_name().as_bytes().starts_with(b"..") {
+            subdirectories.push(entry.file_name());
+            continue;
+        }
         if !entry_type.is_symlink() && !entry_type.is_file() {
             debug!(
                 sl(),
@@ -269,6 +277,16 @@ pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
 
     if !entries.iter().any(|(_, _, sealed)| *sealed) {
         return Ok(false);
+    }
+
+    // The unsealed copy replaces the volume, and it only holds the files at
+    // the top of the volume.
+    if !subdirectories.is_empty() {
+        bail!(
+            "volume {:?} holds sealed secrets next to subdirectories {:?}, which is not supported",
+            src,
+            subdirectories
+        );
     }
 
     // Only needed once there is something to unseal.
@@ -546,6 +564,26 @@ mod tests {
         // No directory to clean up, and the caller keeps the original mount.
         assert!(!dst.exists());
         assert_eq!(fs::read_to_string(volume.join("key-a")).unwrap(), "value-a");
+    }
+
+    /// The layout of a volume that the runtime shipped as an EROFS image, with
+    /// kubelet's links already resolved.
+    #[tokio::test]
+    async fn test_flattened_volume() {
+        let tmp = tempdir().unwrap();
+        let volume = tmp.path().join("volume");
+        fs::create_dir_all(volume.join("subdir")).unwrap();
+        fs::write(volume.join("key-a"), b"value-a").unwrap();
+        fs::write(volume.join("subdir/key-b"), b"value-b").unwrap();
+
+        let dst = tmp.path().join("unsealed");
+        assert!(!unseal_files_into(&volume, &dst).await.unwrap());
+        assert!(!dst.exists());
+
+        // The unsealed copy would lose the subdirectory.
+        fs::write(volume.join("key-a"), b"sealed.value-a").unwrap();
+        assert!(unseal_files_into(&volume, &dst).await.is_err());
+        assert!(!dst.exists());
     }
 
     /// Volumes other than secrets may hold symlinks that do not resolve in
