@@ -68,5 +68,10 @@
     "op": "replace",
     "path": "/guest_file_mounts",
     "value": []
+  },
+  {
+    "op": "replace",
+    "path": "/guest_volumes/enabled",
+    "value": false
   }
 ]
