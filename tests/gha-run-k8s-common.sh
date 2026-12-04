@@ -853,6 +853,14 @@ function deploy_k8s() {
 				# the way we should enable verity support on a live disk.
 				sudo tune2fs -O verity "${root_device}"
 			fi
+			if is_watchable_volume_image_runtime_class "${KATA_HYPERVISOR}"; then
+				# runtime-rs builds watchable volume images with mkfs.erofs and
+				# protects them with veritysetup. The erofs snapshotter jobs
+				# get mkfs.erofs through nodeBinaries, see above.
+				local -a packages=(cryptsetup-bin)
+				[[ "${SNAPSHOTTER:-}" == "erofs" ]] || packages+=(erofs-utils)
+				sudo apt-get -y install --no-install-recommends "${packages[@]}"
+			fi
 			# CONTAINER_ENGINE and CONTAINER_ENGINE_VERSION are set by the caller
 			# shellcheck disable=SC2153,SC2154
 			deploy_vanilla_k8s "${CONTAINER_ENGINE}" "${CONTAINER_ENGINE_VERSION}"
