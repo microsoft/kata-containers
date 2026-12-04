@@ -8,5 +8,10 @@
     "op": "replace",
     "path": "/guest_volumes/enabled",
     "value": false
+  },
+  {
+    "op": "replace",
+    "path": "/guest_directories",
+    "value": false
   }
 ]

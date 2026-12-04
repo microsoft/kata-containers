@@ -269,6 +269,7 @@
             "/var/run/secrets/azure/tokens"
         ]
     },
+    "guest_directories": true,
     "guest_file_mounts": [
         "/etc/hosts",
         "/dev/termination-log",

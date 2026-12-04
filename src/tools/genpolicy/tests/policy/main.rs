@@ -471,6 +471,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_volumes_emptydir_subpath() {
+        runtests("createcontainer/volumes/emptydir_subpath").await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_volumes_config_map() {
         runtests("createcontainer/volumes/config_map").await;
     }
