@@ -12,14 +12,19 @@
 //!
 //! - /etc/hosts, /etc/hostname and /etc/resolv.conf use one file per sandbox,
 //!   written from SetSandboxHostsRequest and CreateSandboxRequest.
+//! - A mount with the X-kata.guest-directory option gets a new, empty
+//!   directory, owned by the container. The directory gets the mode and
+//!   ownership of the same path in the container image, if any, like the
+//!   volumes containerd creates for the VOLUME paths of an image.
 //! - Any other such mount gets a new, empty file, owned by the container.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use oci_spec::runtime::Spec;
+use safe_path::scoped_join;
 
 use crate::network::KATA_GUEST_SANDBOX_DNS_FILE;
 
@@ -27,6 +32,15 @@ pub(crate) const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
 const HOSTS_FILE: &str = "hosts";
 const HOSTNAME_FILE: &str = "hostname";
 const EMPTY_FILES_DIR: &str = "empty-files";
+const EMPTY_DIRS_DIR: &str = "empty-dirs";
+
+/// Mount option asking for an empty directory rather than an empty file. Only
+/// meaningful to the agent, which removes it.
+const GUEST_DIRECTORY_OPTION: &str = "X-kata.guest-directory";
+
+/// Used when the container image has nothing at the mount destination, as
+/// containerd does for the volumes it creates.
+const EMPTY_DIR_MODE: u32 = 0o755;
 
 // Matches the mode kubelet gives the termination log, so that containers
 // running as any user can write their termination message.
@@ -97,6 +111,7 @@ fn do_setup_guest_file_mounts(
     bundle_dir: &Path,
     spec: &mut Spec,
 ) -> Result<()> {
+    let rootfs = spec.root().as_ref().map(|root| root.path().clone());
     let Some(mounts) = spec.mounts_mut().as_mut() else {
         return Ok(());
     };
@@ -113,7 +128,26 @@ fn do_setup_guest_file_mounts(
             continue;
         }
 
-        let destination = m.destination();
+        let destination = m.destination().clone();
+
+        let mut options = m.options().clone().unwrap_or_default();
+        if options.iter().any(|o| o == GUEST_DIRECTORY_OPTION) {
+            options.retain(|o| o != GUEST_DIRECTORY_OPTION);
+            let image_dir = rootfs
+                .as_deref()
+                .and_then(|rootfs| scoped_join(rootfs, &destination).ok());
+            let source = create_empty_dir(
+                &bundle_dir.join(EMPTY_DIRS_DIR),
+                index,
+                image_dir.as_deref(),
+            )
+            .with_context(|| format!("create empty directory for {destination:?}"))?;
+            m.set_options(Some(options));
+            m.set_source(Some(source));
+            continue;
+        }
+
+        let destination = destination.as_path();
         let sandbox_file = if destination == Path::new("/etc/hosts") {
             Some(sandbox_dir.join(HOSTS_FILE))
         } else if destination == Path::new("/etc/hostname") {
@@ -141,6 +175,28 @@ fn do_setup_guest_file_mounts(
     }
 
     Ok(())
+}
+
+/// `image_dir` is the mount destination in the container image, whose mode
+/// and ownership the new directory gets if it is a directory.
+fn create_empty_dir(dir: &Path, index: usize, image_dir: Option<&Path>) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+
+    let path = dir.join(index.to_string());
+    fs::create_dir(&path)?;
+
+    match image_dir
+        .and_then(|d| fs::symlink_metadata(d).ok())
+        .filter(|metadata| metadata.is_dir())
+    {
+        Some(metadata) => {
+            fs::set_permissions(&path, fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
+            chown(&path, Some(metadata.uid()), Some(metadata.gid()))?;
+        }
+        None => fs::set_permissions(&path, fs::Permissions::from_mode(EMPTY_DIR_MODE))?,
+    }
+
+    Ok(path)
 }
 
 fn create_empty_file(dir: &Path, index: usize) -> Result<PathBuf> {
@@ -299,6 +355,66 @@ mod tests {
             assert_eq!(metadata.len(), 0);
             assert_eq!(metadata.permissions().mode() & 0o777, EMPTY_FILE_MODE);
         }
+    }
+
+    #[test]
+    fn test_setup_guest_file_mounts_creates_empty_dirs() {
+        let dir = tempdir().unwrap();
+        let sandbox_dir = dir.path().join("sandbox");
+        let resolv_conf = sandbox_dir.join("resolv.conf");
+        let bundle_dir = dir.path().join("bundle");
+        let empty_dirs = bundle_dir.join(EMPTY_DIRS_DIR);
+
+        // The container image has a /data directory, but no /cache.
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("data")).unwrap();
+        fs::set_permissions(rootfs.join("data"), fs::Permissions::from_mode(0o1770)).unwrap();
+
+        let with_options = |mut m: Mount, options: &[&str]| {
+            m.set_options(Some(options.iter().map(|o| o.to_string()).collect()));
+            m
+        };
+        let mut spec = spec_with(vec![
+            with_options(
+                mount("/data", "bind", None),
+                &["rbind", "rprivate", "rw", GUEST_DIRECTORY_OPTION],
+            ),
+            with_options(
+                mount("/cache", "bind", None),
+                &["rbind", GUEST_DIRECTORY_OPTION, "ro"],
+            ),
+        ]);
+        let mut root = oci_spec::runtime::Root::default();
+        root.set_path(rootfs.clone());
+        spec.set_root(Some(root));
+
+        do_setup_guest_file_mounts(&sandbox_dir, &resolv_conf, &bundle_dir, &mut spec).unwrap();
+
+        assert_eq!(
+            sources(&spec),
+            vec![Some(empty_dirs.join("0")), Some(empty_dirs.join("1"))]
+        );
+
+        let options: Vec<Vec<String>> = spec
+            .mounts()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|m| m.options().clone().unwrap())
+            .collect();
+        assert_eq!(
+            options,
+            vec![vec!["rbind", "rprivate", "rw"], vec!["rbind", "ro"]]
+        );
+
+        let metadata = fs::metadata(empty_dirs.join("0")).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o1770);
+        assert_eq!(fs::read_dir(empty_dirs.join("0")).unwrap().count(), 0);
+
+        let metadata = fs::metadata(empty_dirs.join("1")).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o7777, EMPTY_DIR_MODE);
     }
 
     #[test]
