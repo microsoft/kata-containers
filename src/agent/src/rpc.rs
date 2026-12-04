@@ -82,6 +82,7 @@ use crate::features::get_build_features;
 use crate::guest_files::{
     setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts, KATA_GUEST_SANDBOX_DIR,
 };
+use crate::guest_volumes::{is_guest_volume, setup_guest_volumes};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
@@ -342,9 +343,12 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
+        let mut storages = req.storages.clone();
+        setup_guest_volumes(&cid, &mut storages, &mut oci)?;
+
         let m = add_storages(
             sl(),
-            req.storages.clone(),
+            storages,
             &self.sandbox,
             Some(req.container_id),
             is_pod_sandbox,
@@ -2671,6 +2675,10 @@ fn is_sealed_secret_path(source_path: &str) -> bool {
         "hosts",
         "serviceaccount",
     ];
+
+    if is_guest_volume(source_path) {
+        return true;
+    }
 
     // Ensure the path starts with the base path and does not end with any excluded suffix
     source_path.starts_with(base_path)

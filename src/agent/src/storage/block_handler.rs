@@ -30,6 +30,8 @@ use crate::device::block_device_handler::{
 };
 use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
+#[cfg(feature = "devicemapper")]
+use crate::guest_volumes::{check_guest_volume_tree, is_guest_volume};
 use crate::storage::multi_layer_erofs::is_dmverity_enabled;
 #[cfg(feature = "devicemapper")]
 use crate::storage::multi_layer_erofs::parse_dmverity_options;
@@ -125,17 +127,28 @@ async fn mount_verified(logger: &Logger, storage: &Storage) -> Result<Arc<dyn St
     verified.source = verity_device.clone();
     verified.options.retain(|o| !o.starts_with(X_KATA_PREFIX));
 
-    match common_storage_handler(logger, &verified) {
-        Ok(path) => Ok(Arc::new(VerityStorageDevice {
+    let device = match common_storage_handler(logger, &verified) {
+        Ok(path) => VerityStorageDevice {
             inner: StorageDeviceGeneric::new(path),
             verity_device,
             logger: logger.clone(),
-        })),
+        },
         Err(e) => {
             destroy_partition_dmverity_device(&verity_device, logger).ok();
-            Err(e)
+            return Err(e);
+        }
+    };
+
+    if is_guest_volume(&storage.mount_point) {
+        if let Err(e) = check_guest_volume_tree(Path::new(&storage.mount_point)) {
+            if let Err(cleanup_error) = device.cleanup() {
+                warn!(logger, "failed to clean up rejected volume"; "error" => ?cleanup_error);
+            }
+            return Err(e);
         }
     }
+
+    Ok(Arc::new(device))
 }
 
 /// Refusing is the point: mounting the image unverified would quietly give
