@@ -527,11 +527,14 @@ mod tests {
             &Variant {
                 settings_patch: json_patch(serde_json::json!([
                     {"op": "replace", "path": "/cluster_config/runtime_api", "value": "task"},
-                    {"op": "replace", "path": "/guest_file_mounts", "value": []}
+                    {"op": "replace", "path": "/guest_file_mounts", "value": []},
+                    {"op": "replace", "path": "/guest_volumes/enabled", "value": false}
                 ])),
                 request_patch: json_patch(serde_json::json!([
                     {"op": "replace", "path": "/OCI/Mounts/6/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-4a4c20d48254d738-hosts"},
-                    {"op": "replace", "path": "/OCI/Mounts/7/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-72cfcc0e64a0d1af-termination-log"}
+                    {"op": "replace", "path": "/OCI/Mounts/7/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-72cfcc0e64a0d1af-termination-log"},
+                    {"op": "replace", "path": "/OCI/Mounts/11/source", "value": "/run/kata-containers/shared/containers/a10abe57d2a2e47c30d5bd2427170e019fddc587a59d173544d87842f1905da4-be44d3a46e427870-serviceaccount"},
+                    {"op": "remove", "path": "/storages/1"}
                 ])),
                 cases: "testcases-task-api.json",
                 ..Default::default()
@@ -628,6 +631,11 @@ mod tests {
     #[tokio::test]
     async fn test_create_container_volumes_empty_dir() {
         runtests("createcontainer/volumes/emptydir").await;
+    }
+
+    #[tokio::test]
+    async fn test_create_container_volumes_guest_volumes() {
+        runtests("createcontainer/volumes/guest_volumes").await;
     }
 
     #[tokio::test]

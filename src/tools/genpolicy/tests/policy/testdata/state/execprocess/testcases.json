@@ -205,7 +205,7 @@
                 "rprivate",
                 "ro"
               ],
-              "source": "/run/kata-containers/shared/containers/88941c1e6546ae2aef276f738b162fc379e61467120544e13e5ca5bd204862b9-bbb1a5bd88623ac4-serviceaccount",
+              "source": "0:0",
               "type_": "bind"
             }
           ],
@@ -308,6 +308,27 @@
             "mount_point": "/run/kata-containers/88941c1e6546ae2aef276f738b162fc379e61467120544e13e5ca5bd204862b9/rootfs",
             "options": [],
             "source": "quay.io/prometheus/busybox:latest"
+          },
+          {
+            "driver": "scsi",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "",
+            "options": [
+              "ro",
+              "nosuid",
+              "nodev",
+              "noexec",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=4c2a2d2a8e1f3b5a9d0c7e6f5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.blocksize=4096",
+              "X-kata.dmverity.hashsize=4096",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "source": "0:0",
+            "shared": false
           }
         ],
         "string_user": null
@@ -518,7 +539,7 @@
                 "rprivate",
                 "ro"
               ],
-              "source": "/run/kata-containers/shared/containers/22941c1e6546ae2aef276f738b162fc379e61467120544e13e5ca5bd204862b9-bbb1a5bd88623ac4-serviceaccount",
+              "source": "0:1",
               "type_": "bind"
             }
           ],
@@ -621,6 +642,27 @@
             "mount_point": "/run/kata-containers/22941c1e6546ae2aef276f738b162fc379e61467120544e13e5ca5bd204862b9/rootfs",
             "options": [],
             "source": "quay.io/prometheus/busybox:latest"
+          },
+          {
+            "driver": "scsi",
+            "driver_options": [],
+            "fs_group": null,
+            "fstype": "erofs",
+            "mount_point": "",
+            "options": [
+              "ro",
+              "nosuid",
+              "nodev",
+              "noexec",
+              "X-kata.dmverity-enabled=true",
+              "X-kata.dmverity.roothash=4c2a2d2a8e1f3b5a9d0c7e6f5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928",
+              "X-kata.dmverity.hashoffset=8192",
+              "X-kata.dmverity.blocksize=4096",
+              "X-kata.dmverity.hashsize=4096",
+              "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000"
+            ],
+            "source": "0:1",
+            "shared": false
           }
         ],
         "string_user": null
