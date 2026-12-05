@@ -27,7 +27,7 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
 | `30-allow-unsafe-variables-drop-in.json` | Pods reading `spec.nodeName`, `metadata.uid`, `resourceFieldRef` or unresolved annotations |
-| `30-go-runtime-drop-in.json` | Confidential guest using the Go runtime, which copies single-file mounts and watchable volumes into the guest |
+| `30-go-runtime-drop-in.json` | Confidential guest using the Go runtime, which uses `CopyFile` for single-file mounts and watchable volumes |
 | `30-sandbox-api-drop-in.json` | Pods created through the Sandbox API (containerd `shim` sandboxer) |
 
 `cluster_config.runtime_api` selects the container manager API. The default, `task`, is for containerd's `podsandbox` sandboxer and CRI-O; it includes a pause container. Use `sandbox` for containerd's `shim` sandboxer, which has no pause container and can mount guest-local hostname and DNS templates directly.
@@ -35,6 +35,8 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 The default `guest_file_mounts` list covers Rust runtimes without a shared filesystem. These mounts reach the agent without a source. Policies for runtimes that share or copy these files from the host should use the appropriate platform or Go runtime drop-in. With the Sandbox API, the agent receives the pod name and namespace with `SetSandboxHosts` before creating the first container and validates them against the policy.
 
 By default, `guest_volumes.enabled` expects dm-verity-protected EROFS images for ConfigMap, Secret, projected, and Downward API volumes on `runtime-rs` without a shared filesystem. Use a non-confidential platform or Go runtime drop-in for runtimes that share or copy these volumes instead.
+
+Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.
 
 Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.
 

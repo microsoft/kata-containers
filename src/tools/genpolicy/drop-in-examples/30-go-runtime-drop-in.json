@@ -13,5 +13,12 @@
     "op": "replace",
     "path": "/guest_directories",
     "value": false
+  },
+  {
+    "op": "replace",
+    "path": "/request_defaults/CopyFileRequest",
+    "value": [
+      "$(sfprefix)"
+    ]
   }
 ]
