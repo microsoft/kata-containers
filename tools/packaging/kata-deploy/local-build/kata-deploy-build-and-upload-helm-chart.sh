@@ -22,7 +22,7 @@ CHART_SRC="$(cd "$(dirname "${0}")/../helm-chart/kata-deploy" && pwd)"
 tmp="$(mktemp -d)"
 trap '[[ -n "${KEEP_TMPDIR}" ]] && echo "kept: ${tmp}" || rm -rf "${tmp}"' EXIT
 
-cp -r "${CHART_SRC}" "${tmp}/"
+cp -R "${CHART_SRC}" "${tmp}/"
 
 # Job-mode dispatcher image. Its repo mirrors the kata-deploy repo with
 # "-job-dispatcher" inserted before any "-ci" suffix (so the "-ci" stays last):
