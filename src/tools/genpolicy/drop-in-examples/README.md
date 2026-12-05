@@ -26,6 +26,6 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 | `20-oci-1.2.0-drop-in.json` | OCI bundle version 1.2.0 |
 | `20-oci-1.2.1-drop-in.json` | OCI bundle version 1.2.1 (e.g. k3s, rke2, NVIDIA GPU) |
 | `20-oci-1.3.0-drop-in.json` | OCI bundle version 1.3.0 (e.g. containerd 2.2.x, CBL-Mariner) |
-| `30-go-runtime-drop-in.json` | Confidential guest using the Go runtime, which copies `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`, the termination log, and configMap, secret, projected and downward API volumes into the guest |
+| `30-go-runtime-drop-in.json` | Confidential guest using the Go runtime, which uses `CopyFile` to copy `/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`, the termination log, and configMap, secret, projected and downward API volumes into the guest |
 
 Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.

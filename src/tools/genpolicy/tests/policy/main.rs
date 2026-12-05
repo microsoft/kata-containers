@@ -371,6 +371,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_copyfile_denied() {
+        runtests("copyfile_denied").await;
+    }
+
+    #[tokio::test]
     async fn test_create_sandbox() {
         runtests("createsandbox").await;
     }

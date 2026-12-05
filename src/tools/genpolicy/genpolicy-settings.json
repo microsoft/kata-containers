@@ -419,9 +419,7 @@
                 "00:00:00:00:00:00"
             ]
         },
-        "CopyFileRequest": [
-            "$(sfprefix)"
-        ],
+        "CopyFileRequest": [],
         "ExecProcessRequest": {
             "allowed_commands": [],
             "regex": []
