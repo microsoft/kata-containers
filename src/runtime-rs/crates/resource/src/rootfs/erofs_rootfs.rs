@@ -38,6 +38,7 @@ use kata_types::{
     },
     vmdk::VmdkConfig,
 };
+use nix::sys::statfs::{statfs, FsType, TMPFS_MAGIC};
 use oci_spec::runtime as oci;
 use std::collections::HashMap;
 use std::fs;
@@ -59,6 +60,10 @@ const EROFS_MERGED_VMDK: &str = "merged_fs.vmdk";
 const MAX_ROOTFS_LAYER_DEVICES: usize = 129; // 128 EROFS layers + 1 rw layer (129 total)
 /// Default runtime directory for generated multi-layer EROFS metadata.
 pub(crate) const DEFAULT_KATA_GUEST_ROOT_SHARED_FS: &str = "/run/kata-containers/";
+/// PMEM copies contain whole image layers and must not consume tmpfs memory.
+const DEFAULT_KATA_PMEM_DIR: &str = "/var/lib/kata-containers/pmem";
+// RAMFS_MAGIC from linux/magic.h is not exported by nix.
+const RAMFS_MAGIC: FsType = FsType(0x8584_58f6);
 /// Template for mkdir option in overlay mount (X-containerd.mkdir.path)
 const X_CONTAINERD_MKDIR_PATH: &str = "X-containerd.mkdir.path=";
 /// Template for mkdir option passed to guest agent (X-kata.mkdir.path)
@@ -138,6 +143,19 @@ async fn generate_merged_erofs_vmdk(
     ))
 }
 
+fn validate_pmem_backing_filesystem(path: &Path) -> Result<()> {
+    let fs_type = statfs(path)
+        .with_context(|| format!("statfs PMEM backing path {}", path.display()))?
+        .filesystem_type();
+    if fs_type == TMPFS_MAGIC || fs_type == RAMFS_MAGIC {
+        return Err(anyhow!(
+            "PMEM backing path {} is on tmpfs/ramfs; use disk-backed storage to avoid host memory-cgroup OOM",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Cloud Hypervisor maps the entire PMEM range, including its 2 MiB alignment padding.
 /// Do not extend snapshotter-owned files, which may also be protected by fs-verity.
 fn prepare_pmem_erofs_image(
@@ -158,9 +176,11 @@ fn prepare_pmem_erofs_image(
         .checked_next_multiple_of(ALIGNMENT)
         .context("PMEM image size overflow")?;
     if aligned_size == metadata.len() {
+        validate_pmem_backing_filesystem(source)?;
         return Ok((source.to_path_buf(), None));
     }
 
+    validate_pmem_backing_filesystem(container_dir)?;
     let image = tempfile::Builder::new()
         .prefix("erofs-pmem-")
         .suffix(".raw")
@@ -507,9 +527,7 @@ pub(crate) struct ErofsMultiLayerRootfs {
     rwlayer_storage: Option<Storage>,
     // Read-only EROFS layer storages (lower layers), one per partition in GPT mode
     erofs_storages: Vec<Storage>,
-    // Temporary host files used by VMDK-backed rootfs layouts (GPT
-    // leading-metadata image, padding images, and descriptor), removed after
-    // device teardown.
+    // Generated VMDK metadata or padded PMEM copies, removed after device teardown.
     cleanup_paths: Vec<PathBuf>,
     // Container-scoped runtime directory that may only contain generated helper artifacts.
     generated_artifacts_dir: PathBuf,
@@ -545,6 +563,15 @@ impl ErofsMultiLayerRootfs {
         if use_pmem {
             validate_pmem_erofs_mounts(rootfs_mounts)?;
         }
+        let generated_artifacts_dir = if use_pmem {
+            PathBuf::from(DEFAULT_KATA_PMEM_DIR)
+        } else {
+            PathBuf::from(kata_types::prefix_with_rootless_dir(
+                DEFAULT_KATA_GUEST_ROOT_SHARED_FS,
+            ))
+        }
+        .join(sid)
+        .join(cid);
 
         // Check block device count limit
         let expected_device_count = rootfs_mounts
@@ -654,11 +681,12 @@ impl ErofsMultiLayerRootfs {
                 }
                 fmt if fmt.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE) => {
                     if use_pmem {
-                        let container_dir = ensure_container_dir(sid, cid)?;
+                        fs::create_dir_all(&generated_artifacts_dir)
+                            .context("create disk-backed PMEM image directory")?;
                         let storage = attach_pmem_erofs_mount(
                             device_manager,
                             mount,
-                            &container_dir,
+                            &generated_artifacts_dir,
                             &container_path,
                             &mut device_ids,
                             &mut cleanup_paths,
@@ -1042,11 +1070,7 @@ impl ErofsMultiLayerRootfs {
             rwlayer_storage,
             erofs_storages,
             cleanup_paths,
-            generated_artifacts_dir: PathBuf::from(kata_types::prefix_with_rootless_dir(
-                DEFAULT_KATA_GUEST_ROOT_SHARED_FS,
-            ))
-            .join(sid)
-            .join(cid),
+            generated_artifacts_dir,
         })
     }
 }
@@ -1102,7 +1126,7 @@ impl Rootfs for ErofsMultiLayerRootfs {
             dm.try_remove_device(device_id).await?;
         }
 
-        // Remove temporary VMDK files (GPT leading metadata, padding, descriptor).
+        // Remove generated backing files only after all devices are detached.
         for file_path in &self.cleanup_paths {
             safely_remove_file(file_path, &self.generated_artifacts_dir)?;
         }
@@ -1198,6 +1222,27 @@ mod tests {
         let (path, image) = prepare_pmem_erofs_image(&source, dir.path()).unwrap();
         assert_eq!(path, source);
         assert!(image.is_none());
+    }
+
+    #[test]
+    fn pmem_erofs_rejects_tmpfs_copies_and_aligned_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("layer.erofs");
+        fs::write(&source, [0x5a; 4096]).unwrap();
+        let memory_dir = tempfile::tempdir_in("/dev/shm").unwrap();
+
+        let error = prepare_pmem_erofs_image(&source, memory_dir.path()).unwrap_err();
+        assert!(error.to_string().contains("tmpfs/ramfs"));
+        assert_eq!(fs::read_dir(memory_dir.path()).unwrap().count(), 0);
+
+        let aligned_source = memory_dir.path().join("aligned.erofs");
+        fs::File::create(&aligned_source)
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        let error = prepare_pmem_erofs_image(&aligned_source, dir.path()).unwrap_err();
+        assert!(error.to_string().contains("tmpfs/ramfs"));
+        assert_eq!(fs::metadata(source).unwrap().len(), 4096);
     }
 
     #[test]

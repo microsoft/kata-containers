@@ -82,11 +82,20 @@ is unchanged.
 
 Cloud Hypervisor requires PMEM image sizes to be multiples of 2 MiB.
 Already-aligned layers are used directly. Otherwise, the runtime creates a
-padded raw copy in its per-container runtime directory, using a reflink when
-the host filesystem supports it and a regular copy otherwise. These temporary
-copies are removed after device teardown. Containerd's original layer files
-are not modified. Allow enough host disk space for copies when reflinks are
-unavailable.
+padded raw copy under `/var/lib/kata-containers/pmem/<sandbox-id>/<container-id>/`,
+using a reflink when the source and destination filesystems support it and a
+regular copy otherwise. These temporary copies are removed after device teardown.
+Containerd's original layer files are not modified. Allow enough host disk space
+for copies when reflinks are unavailable.
+
+!!! warning "Use disk-backed storage for PMEM copies"
+    The PMEM copy directory must be writable by the shim and reside on disk-backed
+    storage. The runtime rejects tmpfs and ramfs backing filesystems, including
+    for already-aligned source images. Do not put large PMEM copies under `/run`:
+    on typical nodes it is tmpfs, and the copies consume the pod's host memory
+    budget. This can OOM-kill the hypervisor even before the workload starts.
+    For rootless operation, pre-create the PMEM copy directory with write access
+    for the shim user.
 
 The guest kernel needs `CONFIG_VIRTIO_PMEM`, `CONFIG_LIBNVDIMM`,
 `CONFIG_BLK_DEV_PMEM`, `CONFIG_FS_DAX`, and `CONFIG_EROFS_FS`. Use uncompressed
