@@ -176,8 +176,14 @@ impl CloudHypervisorInner {
                 }
             })
             .collect();
-        let (shared_fs_devices, network_devices, host_devices, protection_device, boot_disks) =
-            self.get_shared_devices().await?;
+        let (
+            shared_fs_devices,
+            network_devices,
+            host_devices,
+            protection_device,
+            boot_disks,
+            boot_pmem,
+        ) = self.get_shared_devices().await?;
 
         let sandbox_path = get_sandbox_path(&self.id);
 
@@ -202,6 +208,7 @@ impl CloudHypervisorInner {
             shared_fs_devices,
             host_devices,
             boot_disks,
+            boot_pmem,
             protection_device,
             ..Default::default()
         };

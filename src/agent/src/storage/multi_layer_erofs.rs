@@ -23,6 +23,7 @@ use tokio::time::sleep;
 use crate::device::block_device_handler::{
     get_virtio_blk_mmio_device_name, get_virtio_blk_pci_device_name,
 };
+use crate::device::nvdimm_device_handler::wait_for_pmem_device;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::linux_abi::pcipath_from_dev_tree_path;
 use crate::mount::baremount;
@@ -31,7 +32,9 @@ use crate::sandbox::Sandbox;
 use crate::storage::{StorageContext, StorageHandler};
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{create_mount_destination, Mounter};
-use kata_types::device::{DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE};
+use kata_types::device::{
+    DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_NVDIMM_TYPE, DRIVER_SCSI_TYPE,
+};
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{cleanup_dmverity_devices, create_dmverity_device, DmVerityInfo};
 use kata_types::mount::StorageDevice;
@@ -896,8 +899,7 @@ async fn wait_and_mount_layer(
             "devname" => &dev_path,
             "mount-point" => layer_mount.display(),
         );
-        // EROFS layers must be mounted read-only
-        (nix::mount::MsFlags::MS_RDONLY, "ro".to_string())
+        erofs_mount_options(layer)?
     } else {
         // For non-EROFS layers, we can apply any specified mount options.
         // Filter out X-kata.* custom options before mount
@@ -936,11 +938,37 @@ async fn wait_and_mount_layer(
     })
 }
 
+fn erofs_mount_options(layer: &Storage) -> Result<(nix::mount::MsFlags, String)> {
+    if layer.driver != DRIVER_NVDIMM_TYPE {
+        return Ok((nix::mount::MsFlags::MS_RDONLY, "ro".to_string()));
+    }
+
+    let options: Vec<String> = layer
+        .options
+        .iter()
+        .filter(|option| !option.starts_with("X-kata."))
+        .cloned()
+        .collect();
+    let (flags, data) = kata_sys_util::mount::parse_mount_options(&options)?;
+    Ok((flags | nix::mount::MsFlags::MS_RDONLY, data))
+}
+
 async fn resolve_base_device_path(
     layer: &Storage,
     sandbox: &Arc<Mutex<Sandbox>>,
 ) -> Result<String> {
     let base_dev_path = match layer.driver.as_str() {
+        DRIVER_NVDIMM_TYPE => {
+            wait_for_pmem_device(sandbox, &layer.source).await?;
+            for source in layer
+                .options
+                .iter()
+                .filter_map(|opt| opt.strip_prefix("device="))
+            {
+                wait_for_pmem_device(sandbox, source).await?;
+            }
+            layer.source.clone()
+        }
         DRIVER_SCSI_TYPE => {
             // For SCSI devices, we need to wait for the device to appear and get its path before mounting.
             get_scsi_device_name(sandbox, &layer.source).await?
@@ -1044,6 +1072,30 @@ async fn wait_for_partition_device(device_path: &str, logger: &Logger) -> Result
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn test_pmem_erofs_mount_options_preserve_dax_and_extra_devices() {
+        let mut layer = Storage {
+            driver: DRIVER_NVDIMM_TYPE.to_string(),
+            options: vec![
+                "rw".to_string(),
+                "dax=always".to_string(),
+                "device=/dev/pmem1".to_string(),
+                OPT_MULTI_LAYER.to_string(),
+                OPT_OVERLAY_LOWER.to_string(),
+            ],
+            ..Default::default()
+        };
+        let (flags, data) = erofs_mount_options(&layer).unwrap();
+        assert!(flags.contains(nix::mount::MsFlags::MS_RDONLY));
+        assert_eq!(data, "dax=always,device=/dev/pmem1");
+
+        layer.driver = DRIVER_BLK_PCI_TYPE.to_string();
+        assert_eq!(
+            erofs_mount_options(&layer).unwrap(),
+            (nix::mount::MsFlags::MS_RDONLY, "ro".to_string())
+        );
+    }
 
     // --- validate_container_id ---
 

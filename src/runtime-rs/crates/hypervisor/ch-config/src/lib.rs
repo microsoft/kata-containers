@@ -562,6 +562,7 @@ pub struct NamedHypervisorConfig {
     pub host_devices: Option<Vec<DeviceConfig>>,
 
     pub boot_disks: Option<Vec<DiskConfig>>,
+    pub boot_pmem: Option<Vec<PmemConfig>>,
 
     pub protection_device: Option<ProtectionDevConfig>,
 }

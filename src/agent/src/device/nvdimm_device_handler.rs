@@ -75,8 +75,11 @@ impl PmemBlockMatcher {
 
 impl UeventMatcher for PmemBlockMatcher {
     fn is_match(&self, uev: &Uevent) -> bool {
+        let is_virtio_pmem = uev.devpath.starts_with("/devices/")
+            && uev.devpath.contains("/virtio")
+            && uev.devpath.contains("/ndbus");
         uev.subsystem == BLOCK
-            && uev.devpath.starts_with(ACPI_DEV_PATH)
+            && (uev.devpath.starts_with(ACPI_DEV_PATH) || is_virtio_pmem)
             && uev.devpath.ends_with(&self.suffix)
             && !uev.devname.is_empty()
     }
@@ -99,6 +102,19 @@ mod tests {
             ACPI_DEV_PATH, region, region, devname
         );
         uev
+    }
+
+    #[test]
+    fn test_virtio_pmem_block_matcher() {
+        let matcher = PmemBlockMatcher::new("pmem0");
+        let mut uev = create_pmem_uevent("pmem0", 0);
+        uev.devpath =
+            "/devices/pci0000:00/0000:00:06.0/virtio5/ndbus0/region0/namespace0.0/block/pmem0"
+                .to_string();
+        assert!(matcher.is_match(&uev));
+        assert!(!PmemBlockMatcher::new("pmem1").is_match(&uev));
+        uev.subsystem = test_helpers::SUBSYSTEM_NET.to_string();
+        assert!(!matcher.is_match(&uev));
     }
 
     #[rstest]
