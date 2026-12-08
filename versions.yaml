@@ -80,7 +80,7 @@ assets:
         OpenVMM is a modular, cross-platform Virtual Machine Monitor written
         in Rust
       url: "https://github.com/microsoft/openvmm"
-      version: "openvmm-v0.2.0"
+      version: "openvmm-v0.6.0"
 
     firecracker:
       description: "Firecracker micro-VMM"
