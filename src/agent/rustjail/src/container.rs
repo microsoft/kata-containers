@@ -470,6 +470,10 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
     }
 
+    if init && !to_new.contains(CloneFlags::CLONE_NEWNS) {
+        return Err(anyhow!("containers must use a private mount namespace"));
+    }
+
     if to_new.contains(CloneFlags::CLONE_NEWUSER) {
         userns = true;
     }
@@ -1029,6 +1033,7 @@ impl BaseContainer for LinuxContainer {
                     .ok_or_else(|| anyhow!("missing process capabilities"))?,
             ));
         }
+        capabilities::harden_process(&mut p.oci);
 
         let (pfd_log, cfd_log) = unistd::pipe().context("failed to create pipe")?;
 
@@ -1740,12 +1745,20 @@ impl LinuxContainer {
         id: T,
         base: T,
         devcg_info: Option<Arc<RwLock<DevicesCgroupInfo>>>,
-        config: Config,
+        mut config: Config,
         logger: &Logger,
     ) -> Result<Self> {
         let base = base.into();
         let id = id.into();
         let root = format!("{}/{}", base.as_str(), id.as_str());
+
+        if let Some(process) = config
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.process_mut().as_mut())
+        {
+            capabilities::harden_process(process);
+        }
 
         // validate oci spec
         validator::validate(&config)?;

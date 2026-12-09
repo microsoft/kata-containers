@@ -43,6 +43,16 @@ const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
 
+pub(crate) fn validate_pmem_storage(storage: &Storage) -> Result<()> {
+    if storage.driver == DRIVER_NVDIMM_TYPE {
+        let (flags, _) = kata_sys_util::mount::parse_mount_options(&storage.options)?;
+        if !flags.contains(nix::mount::MsFlags::MS_RDONLY) {
+            return Err(anyhow!("pmem storage must be mounted read-only"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct BlockStorageDriverOptions {
     has_ephemeral_encryption: bool,
@@ -319,6 +329,23 @@ mod tests {
         }
 
         server.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn pmem_storage_requires_effective_readonly_mount_options() {
+        for (options, allowed) in [
+            (vec![], false),
+            (vec!["rw"], false),
+            (vec!["ro", "rw"], false),
+            (vec!["rw", "ro", "dax"], true),
+        ] {
+            let storage = Storage {
+                driver: DRIVER_NVDIMM_TYPE.into(),
+                options: options.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            assert_eq!(validate_pmem_storage(&storage).is_ok(), allowed);
+        }
     }
 
     fn storage_with_driver_options(options: &[&str]) -> Storage {
