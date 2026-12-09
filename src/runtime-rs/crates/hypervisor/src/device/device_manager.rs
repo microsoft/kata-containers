@@ -5,7 +5,7 @@
 //
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -56,34 +56,34 @@ macro_rules! release_index {
 
 /// block_index and released_block_index are used to search an available block index
 /// in Sandbox.
-/// pmem_index and released_pmem_index are used to search an available pmem index
-/// in Sandbox.
-///
-/// @pmem_index generally default is 0 for <pmem0>;
 /// @block_index generally default is 0 for <vda>;
-/// @released_pmem_index for pmem devices removed and indexes will released at the same time.
 /// @released_block_index for blk devices removed and indexes will released at the same time.
 #[derive(Clone, Debug, Default)]
 struct SharedInfo {
-    pmem_index: u64,
+    pmem_indices: HashSet<u64>,
     block_index: u64,
-    released_pmem_index: Vec<u64>,
     released_block_index: Vec<u64>,
 }
 
 impl SharedInfo {
     async fn new() -> Self {
         SharedInfo {
-            pmem_index: 0,
+            pmem_indices: HashSet::new(),
             block_index: 0,
-            released_pmem_index: vec![],
             released_block_index: vec![],
         }
     }
 
     fn declare_device_index(&mut self, is_pmem: bool) -> Result<u64> {
         if is_pmem {
-            declare_index!(self, pmem_index, released_pmem_index)
+            // Linux assigns the lowest available /dev/pmemN index, including
+            // holes left by unplugged devices in a restored VM.
+            let mut index = 0u64;
+            while self.pmem_indices.contains(&index) {
+                index = index.checked_add(1).context("PMEM device index overflow")?;
+            }
+            self.pmem_indices.insert(index);
+            Ok(index)
         } else {
             declare_index!(self, block_index, released_block_index)
         }
@@ -91,7 +91,7 @@ impl SharedInfo {
 
     fn release_device_index(&mut self, index: u64, is_pmem: bool) {
         if is_pmem {
-            release_index!(self, index, released_pmem_index);
+            self.pmem_indices.remove(&index);
         } else {
             release_index!(self, index, released_block_index);
         }
@@ -105,6 +105,7 @@ pub struct DeviceManager {
     hypervisor: Arc<dyn Hypervisor>,
     shared_info: SharedInfo,
     pcie_topology: Option<PCIeTopology>,
+    restored_pmem_devices: HashMap<String, (PathBuf, u64)>,
 }
 
 impl DeviceManager {
@@ -118,6 +119,7 @@ impl DeviceManager {
             hypervisor,
             shared_info: SharedInfo::new().await,
             pcie_topology: PCIeTopology::new(topo_config),
+            restored_pmem_devices: HashMap::new(),
         })
     }
 
@@ -220,8 +222,50 @@ impl DeviceManager {
         ))
     }
 
-    pub async fn remove_restored_device(&self, device_id: &str) -> Result<()> {
-        self.hypervisor.remove_restored_device(device_id).await
+    pub fn register_restored_pmem_devices(
+        &mut self,
+        devices: Vec<(String, PathBuf, u64)>,
+    ) -> Result<()> {
+        for (id, path, index) in devices {
+            if let Some(existing) = self.restored_pmem_devices.get(&id) {
+                if existing != &(path, index) {
+                    return Err(anyhow!("conflicting restored PMEM device {id}"));
+                }
+                continue;
+            }
+            if !self.shared_info.pmem_indices.insert(index) {
+                return Err(anyhow!("duplicate restored PMEM guest index {index}"));
+            }
+            self.restored_pmem_devices.insert(id, (path, index));
+        }
+        Ok(())
+    }
+
+    pub async fn snapshot_pmem_device_indices(&self) -> Result<HashMap<PathBuf, u64>> {
+        let mut indices: HashMap<_, _> = self.restored_pmem_devices.values().cloned().collect();
+        for device in self.devices.values() {
+            if let DeviceType::BlockModern(block) = device.lock().await.get_device_info().await {
+                let block = block.lock().await;
+                if block.config.driver_option == *KATA_NVDIMM_DEV_TYPE {
+                    let path = PathBuf::from(&block.config.path_on_host);
+                    if indices
+                        .insert(path, block.config.index)
+                        .is_some_and(|index| index != block.config.index)
+                    {
+                        return Err(anyhow!("PMEM backing image has conflicting guest indices"));
+                    }
+                }
+            }
+        }
+        Ok(indices)
+    }
+
+    pub async fn remove_restored_device(&mut self, device_id: &str) -> Result<()> {
+        self.hypervisor.remove_restored_device(device_id).await?;
+        if let Some((_, index)) = self.restored_pmem_devices.remove(device_id) {
+            self.shared_info.release_device_index(index, true);
+        }
+        Ok(())
     }
 
     async fn get_device_info(&self, device_id: &str) -> Result<DeviceType> {
@@ -702,6 +746,34 @@ mod tests {
     use std::sync::Arc;
     use tests_utils::load_test_config;
     use tokio::sync::RwLock;
+
+    #[tokio::test]
+    async fn restored_pmem_indices_reserve_live_devices_and_reuse_holes() {
+        let mut manager = DeviceManager::new(Arc::new(Qemu::new()), None)
+            .await
+            .unwrap();
+        manager
+            .register_restored_pmem_devices(vec![
+                ("first".into(), "/snapshot/first.erofs".into(), 0),
+                ("second".into(), "/snapshot/second.erofs".into(), 2),
+                ("first".into(), "/snapshot/first.erofs".into(), 0),
+            ])
+            .unwrap();
+        let indices = manager.snapshot_pmem_device_indices().await.unwrap();
+        assert_eq!(indices[std::path::Path::new("/snapshot/second.erofs")], 2);
+        assert_eq!(manager.shared_info.declare_device_index(true).unwrap(), 1);
+        assert_eq!(manager.shared_info.declare_device_index(true).unwrap(), 3);
+        manager.shared_info.release_device_index(1, true);
+        assert_eq!(manager.shared_info.declare_device_index(true).unwrap(), 1);
+        assert_eq!(manager.shared_info.declare_device_index(true).unwrap(), 4);
+        assert!(manager
+            .register_restored_pmem_devices(vec![(
+                "conflict".into(),
+                "/snapshot/third.erofs".into(),
+                2
+            ),])
+            .is_err());
+    }
 
     async fn new_device_manager() -> Result<Arc<RwLock<DeviceManager>>> {
         let hypervisor_name: &str = "qemu";

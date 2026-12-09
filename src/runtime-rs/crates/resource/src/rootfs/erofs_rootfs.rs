@@ -249,7 +249,7 @@ impl VmdkDescriptorWriter {
     }
 }
 
-fn validate_pmem_backing_filesystem(path: &Path) -> Result<()> {
+pub(super) fn validate_pmem_backing_filesystem(path: &Path) -> Result<()> {
     let fs_type = statfs(path)
         .with_context(|| format!("statfs PMEM backing path {}", path.display()))?
         .filesystem_type();
@@ -574,6 +574,7 @@ async fn attach_pmem_erofs_mount(
     container_path: &str,
     device_ids: &mut Vec<String>,
     cleanup_paths: &mut Vec<PathBuf>,
+    pmem_sources: &mut Vec<PathBuf>,
 ) -> Result<Storage> {
     let sources = std::iter::once(mount.source.as_str()).chain(
         mount
@@ -598,6 +599,7 @@ async fn attach_pmem_erofs_mount(
             cleanup_paths.push(path);
         }
         let (storage, id) = extract_block_device_info(&device, true).await?;
+        pmem_sources.push(path);
         storages.push(storage);
         device_ids.push(id);
     }
@@ -659,6 +661,7 @@ pub(crate) struct ErofsMultiLayerRootfs {
     writable_source: Option<PathBuf>,
     readonly_sources: Vec<PathBuf>,
     readonly_disk_path: Option<PathBuf>,
+    pmem_sources: Vec<PathBuf>,
     gpt_partitioned: bool,
     gpt_layout: Option<GptDiskLayout>,
     gpt_files: Option<GptMetadataFiles>,
@@ -690,6 +693,7 @@ impl ErofsMultiLayerRootfs {
         let mut writable_source: Option<PathBuf> = None;
         let mut readonly_sources: Vec<PathBuf> = Vec::new();
         let mut readonly_disk_path: Option<PathBuf> = None;
+        let mut pmem_sources = Vec::new();
         let mut gpt_partitioned = false;
         let mut snapshot_gpt_layout: Option<GptDiskLayout> = None;
         let mut snapshot_gpt_files: Option<GptMetadataFiles> = None;
@@ -834,6 +838,7 @@ impl ErofsMultiLayerRootfs {
                             &container_path,
                             &mut device_ids,
                             &mut cleanup_paths,
+                            &mut pmem_sources,
                         )
                         .await?;
                         erofs_storages.push(storage);
@@ -1245,6 +1250,7 @@ impl ErofsMultiLayerRootfs {
             generated_artifacts_dir,
             writable_source,
             readonly_sources,
+            pmem_sources,
             readonly_disk_path: if use_pmem {
                 None
             } else {
@@ -1364,76 +1370,111 @@ impl ErofsMultiLayerRootfs {
         staging: &Path,
         final_destination: &Path,
     ) -> Result<RootfsSnapshotArtifacts> {
-        let readonly_disk_path = self.readonly_disk_path.as_ref().context(
-            "snapshot/restore of PMEM EROFS layers is not supported; use virtio-blk-pci",
-        )?;
+        let sources = if self.readonly_disk_path.is_some() {
+            &self.readonly_sources
+        } else {
+            if self.pmem_sources.is_empty() {
+                return Err(anyhow!("missing PMEM EROFS sources for snapshot"));
+            }
+            &self.pmem_sources
+        };
         let directory = self.snapshot_directory(staging)?;
         let final_directory = final_destination
             .join("containers")
             .join(&self.container_id);
         let mut files = Vec::new();
-        let mut copied_layers = Vec::with_capacity(self.readonly_sources.len());
+        let mut copied_layers = Vec::with_capacity(sources.len());
 
-        for (index, source) in self.readonly_sources.iter().enumerate() {
+        for (index, source) in sources.iter().enumerate() {
             let copied = directory.join(format!("lower-{index:04}.erofs"));
             Self::copy_snapshot_file(source, &copied)?;
             files.push(copied.clone());
             copied_layers.push(copied);
         }
 
-        let snapshot_readonly = if self.gpt_partitioned {
-            let mut layout = self
-                .gpt_layout
-                .clone()
-                .ok_or_else(|| anyhow!("missing GPT layout for EROFS snapshot"))?;
-            if layout.partitions.len() != copied_layers.len() {
-                return Err(anyhow!(
-                    "GPT partition/layer count mismatch: {} != {}",
-                    layout.partitions.len(),
-                    copied_layers.len()
-                ));
-            }
-            for (partition, copied) in layout.partitions.iter_mut().zip(&copied_layers) {
-                partition.layer.path = copied.display().to_string();
-            }
+        let readonly_disk = if let Some(readonly_disk_path) = &self.readonly_disk_path {
+            let snapshot_readonly = if self.gpt_partitioned {
+                let mut layout = self
+                    .gpt_layout
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing GPT layout for EROFS snapshot"))?;
+                if layout.partitions.len() != copied_layers.len() {
+                    return Err(anyhow!(
+                        "GPT partition/layer count mismatch: {} != {}",
+                        layout.partitions.len(),
+                        copied_layers.len()
+                    ));
+                }
+                for (partition, copied) in layout.partitions.iter_mut().zip(&copied_layers) {
+                    partition.layer.path = copied.display().to_string();
+                }
 
-            let source_gpt = self
-                .gpt_files
-                .as_ref()
-                .ok_or_else(|| anyhow!("missing GPT metadata for EROFS snapshot"))?;
-            let head_path = directory.join("gpt-head.img");
-            Self::copy_snapshot_file(&source_gpt.head_path, &head_path)?;
-            files.push(head_path.clone());
+                let source_gpt = self
+                    .gpt_files
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing GPT metadata for EROFS snapshot"))?;
+                let head_path = directory.join("gpt-head.img");
+                Self::copy_snapshot_file(&source_gpt.head_path, &head_path)?;
+                files.push(head_path.clone());
 
-            let descriptor = directory.join("rootfs.vmdk");
-            let pad_paths = create_gpt_vmdk_descriptor(
-                &descriptor,
-                &layout,
-                &GptMetadataFiles {
-                    head_path,
-                    head_sectors: source_gpt.head_sectors,
-                    pad_paths: Vec::new(),
-                },
-            )?;
-            Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
-            files.extend(pad_paths);
-            files.push(descriptor.clone());
-            descriptor
-        } else if copied_layers.len() > 1 {
-            let descriptor = directory.join("rootfs.vmdk");
-            let paths = copied_layers
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>();
-            create_vmdk_descriptor(&descriptor, &paths)?;
-            Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
-            files.push(descriptor.clone());
-            descriptor
+                let descriptor = directory.join("rootfs.vmdk");
+                let pad_paths = create_gpt_vmdk_descriptor(
+                    &descriptor,
+                    &layout,
+                    &GptMetadataFiles {
+                        head_path,
+                        head_sectors: source_gpt.head_sectors,
+                        pad_paths: Vec::new(),
+                    },
+                )?;
+                Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
+                files.extend(pad_paths);
+                files.push(descriptor.clone());
+                descriptor
+            } else if copied_layers.len() > 1 {
+                let descriptor = directory.join("rootfs.vmdk");
+                let paths = copied_layers
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>();
+                create_vmdk_descriptor(&descriptor, &paths)?;
+                Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
+                files.push(descriptor.clone());
+                descriptor
+            } else {
+                copied_layers
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("missing EROFS layer for snapshot"))?
+            };
+            Some(SnapshotDiskPath {
+                live_path: readonly_disk_path.clone(),
+                snapshot_path: final_directory.join(
+                    snapshot_readonly
+                        .file_name()
+                        .context("snapshot readonly disk has no filename")?,
+                ),
+            })
         } else {
-            copied_layers
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("missing EROFS layer for snapshot"))?
+            None
+        };
+        let pmem_devices = if readonly_disk.is_none() {
+            self.pmem_sources
+                .iter()
+                .zip(&copied_layers)
+                .map(|(source, copied)| -> Result<SnapshotDiskPath> {
+                    Ok(SnapshotDiskPath {
+                        live_path: source.clone(),
+                        snapshot_path: final_directory.join(
+                            copied
+                                .file_name()
+                                .context("snapshot PMEM image has no filename")?,
+                        ),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
         };
 
         let writable_disk = self
@@ -1454,14 +1495,8 @@ impl ErofsMultiLayerRootfs {
             cri_name: self.cri_name.clone(),
             source_host_id: self.container_id.clone(),
             snapshot_guest_id: self.container_id.clone(),
-            readonly_disk: SnapshotDiskPath {
-                live_path: readonly_disk_path.clone(),
-                snapshot_path: final_directory.join(
-                    snapshot_readonly
-                        .file_name()
-                        .ok_or_else(|| anyhow!("snapshot readonly disk has no filename"))?,
-                ),
-            },
+            readonly_disk,
+            pmem_devices,
             writable_disk,
             files,
         })
@@ -1713,6 +1748,7 @@ mod tests {
         let manager = RwLock::new(DeviceManager::new(hypervisor, None).await.unwrap());
         let mut ids = Vec::new();
         let mut paths = Vec::new();
+        let mut sources = Vec::new();
         let mut layer = mount(
             EROFS_ROOTFS_TYPE,
             &["ro", "loop", &format!("device={}", second.display())],
@@ -1725,6 +1761,7 @@ mod tests {
             "/rootfs",
             &mut ids,
             &mut paths,
+            &mut sources,
         )
         .await
         .unwrap();
@@ -1750,6 +1787,7 @@ mod tests {
             "/rootfs",
             &mut ids,
             &mut paths,
+            &mut sources,
         )
         .await
         .unwrap();
@@ -2040,6 +2078,7 @@ mod tests {
             writable_source: Some(writable.clone()),
             readonly_sources: vec![layer0.clone(), layer1.clone()],
             readonly_disk_path: Some(live_vmdk.clone()),
+            pmem_sources: Vec::new(),
             gpt_partitioned: true,
             gpt_layout: Some(GptDiskLayout {
                 partitions,
@@ -2073,6 +2112,8 @@ mod tests {
         assert_eq!(
             artifacts
                 .readonly_disk
+                .as_ref()
+                .unwrap()
                 .snapshot_path
                 .parent()
                 .unwrap()
@@ -2080,7 +2121,10 @@ mod tests {
                 .unwrap(),
             "host-workload-id"
         );
-        assert_eq!(artifacts.readonly_disk.live_path, live_vmdk);
+        assert_eq!(
+            artifacts.readonly_disk.as_ref().unwrap().live_path,
+            live_vmdk
+        );
         assert_eq!(
             fs::metadata(staging.join("containers/host-workload-id/rwlayer.img"))
                 .unwrap()
@@ -2101,7 +2145,12 @@ mod tests {
             );
         }
         fs::rename(&staging, &published).unwrap();
-        assert!(artifacts.readonly_disk.snapshot_path.is_file());
+        assert!(artifacts
+            .readonly_disk
+            .as_ref()
+            .unwrap()
+            .snapshot_path
+            .is_file());
         for extent in [
             "gpt-head.img",
             "lower-0000.erofs",
@@ -2110,6 +2159,8 @@ mod tests {
         ] {
             assert!(artifacts
                 .readonly_disk
+                .as_ref()
+                .unwrap()
                 .snapshot_path
                 .parent()
                 .unwrap()
@@ -2150,6 +2201,7 @@ mod tests {
             writable_source: None,
             readonly_sources: vec![layer0, layer1],
             readonly_disk_path: Some(live_vmdk),
+            pmem_sources: Vec::new(),
             gpt_partitioned: false,
             gpt_layout: None,
             gpt_files: None,
@@ -2158,7 +2210,8 @@ mod tests {
         let artifacts = rootfs
             .package_snapshot_artifacts(snapshot.path(), snapshot.path())
             .unwrap();
-        let descriptor = fs::read_to_string(&artifacts.readonly_disk.snapshot_path).unwrap();
+        let descriptor =
+            fs::read_to_string(&artifacts.readonly_disk.as_ref().unwrap().snapshot_path).unwrap();
         assert!(!descriptor.contains(&live.path().display().to_string()));
         assert!(!descriptor.contains(&snapshot.path().display().to_string()));
         assert!(descriptor.contains("FLAT \"lower-0000.erofs\""));
@@ -2179,7 +2232,16 @@ mod tests {
     }
 
     #[test]
-    fn pmem_snapshot_is_rejected_without_writing_artifacts() {
+    fn pmem_snapshot_packages_backing_images_without_vmdk() {
+        let live = tempfile::tempdir().unwrap();
+        let first = live.path().join("first.raw");
+        let second = live.path().join("second.raw");
+        for path in [&first, &second] {
+            fs::File::create(path)
+                .unwrap()
+                .set_len(2 * 1024 * 1024)
+                .unwrap();
+        }
         let rootfs = ErofsMultiLayerRootfs {
             linear_disk: None,
             cri_name: "workload".to_string(),
@@ -2195,15 +2257,35 @@ mod tests {
             writable_source: None,
             readonly_sources: Vec::new(),
             readonly_disk_path: None,
+            pmem_sources: vec![first.clone(), second.clone()],
             gpt_partitioned: false,
             gpt_layout: None,
             gpt_files: None,
         };
-        let rejected_snapshot = tempfile::tempdir().unwrap();
-        let error = rootfs
-            .package_snapshot_artifacts(rejected_snapshot.path(), rejected_snapshot.path())
-            .unwrap_err();
-        assert!(error.to_string().contains("PMEM EROFS"));
-        assert_eq!(fs::read_dir(rejected_snapshot.path()).unwrap().count(), 0);
+        let staging = tempfile::tempdir().unwrap();
+        let published = live.path().join("published");
+        let artifacts = rootfs
+            .package_snapshot_artifacts(staging.path(), &published)
+            .unwrap();
+        assert!(artifacts.readonly_disk.is_none());
+        assert_eq!(artifacts.pmem_devices.len(), 2);
+        assert_eq!(artifacts.pmem_devices[0].live_path, first);
+        assert_eq!(artifacts.pmem_devices[1].live_path, second);
+        for (index, device) in artifacts.pmem_devices.iter().enumerate() {
+            assert_eq!(
+                device.snapshot_path,
+                published
+                    .join("containers/host-workload-id")
+                    .join(format!("lower-{index:04}.erofs"))
+            );
+            assert_eq!(
+                fs::metadata(&artifacts.files[index]).unwrap().len(),
+                2 * 1024 * 1024
+            );
+        }
+        live.close().unwrap();
+        for file in &artifacts.files {
+            assert!(file.is_file());
+        }
     }
 }

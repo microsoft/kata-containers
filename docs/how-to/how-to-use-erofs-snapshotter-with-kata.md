@@ -84,11 +84,29 @@ or inline file data is not eligible for DAX.
     A padded copy also does not retain the original file's host fs-verity
     protection.
 
-!!! warning "Workload snapshots"
-    Snapshot packaging and restoration of PMEM EROFS layers are not supported
-    by this port. Snapshot creation fails explicitly for PMEM-backed containers.
-    Keep `block_device_driver = "virtio-blk-pci"` for workload snapshots until
-    PMEM-aware snapshot support is added.
+Workload snapshot and restore support includes PMEM EROFS layers. Snapshot
+creation packages every attached raw image, including alignment padding, and
+deduplicates shared layers. Restore reuses these immutable images with the
+captured PMEM device identities and guest device numbers, and creates private
+copies of writable ext4 layers. The snapshot directory must remain on disk-backed
+storage, not tmpfs or ramfs.
+
+Use the same snapshot creation command and `io.katacontainers.snapshot-name`
+Pod annotation as for virtio-blk workloads. Snapshots of restored workloads
+are also supported. The manifest format includes PMEM device mappings; the
+runtime continues to accept earlier virtio-blk snapshots, provided their
+runtime package version matches. Older runtimes cannot consume the new format.
+
+!!! note "Snapshot memory allocation"
+    The logical size of `memory-ranges` still reflects guest RAM. Its allocated
+    size and capture time also depend on Cloud Hypervisor's memory backing and
+    restore mode. A snapshot of a restored VM can allocate the full memory file
+    even when the guest page cache remains small.
+
+!!! warning "Container restart limitation"
+    Restarting an individual PMEM-backed container in the same VM can fail with
+    an EROFS `EEXIST` mount error. This also occurs without snapshot or restore;
+    recreate the Pod sandbox instead of relying on an in-place container restart.
 
 To check attachment and mount options from the guest debug console:
 

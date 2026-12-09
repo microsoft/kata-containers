@@ -58,7 +58,9 @@ pub struct RootfsSnapshotArtifacts {
     pub source_host_id: String,
     // Stable guest ID survives host rekeying in recursive snapshots.
     pub snapshot_guest_id: String,
-    pub readonly_disk: SnapshotDiskPath,
+    pub readonly_disk: Option<SnapshotDiskPath>,
+    #[serde(default)]
+    pub pmem_devices: Vec<SnapshotDiskPath>,
     pub writable_disk: Option<SnapshotDiskPath>,
     pub files: Vec<PathBuf>,
 }
@@ -68,14 +70,44 @@ fn canonicalize_shared_readonly_artifacts(
     staging: &Path,
     final_destination: &Path,
 ) -> Result<()> {
-    let mut canonical_paths = HashMap::<PathBuf, PathBuf>::new();
+    let mut canonical_paths = HashMap::<(bool, PathBuf), PathBuf>::new();
 
     for artifact in artifacts {
-        let Some(canonical_path) = canonical_paths.get(&artifact.readonly_disk.live_path) else {
-            canonical_paths.insert(
-                artifact.readonly_disk.live_path.clone(),
-                artifact.readonly_disk.snapshot_path.clone(),
-            );
+        if artifact.readonly_disk.is_some() == !artifact.pmem_devices.is_empty() {
+            return Err(anyhow!(
+                "snapshot rootfs requires exactly one readonly storage mode"
+            ));
+        }
+        if !artifact.pmem_devices.is_empty() {
+            for pmem in &mut artifact.pmem_devices {
+                let key = (true, pmem.live_path.clone());
+                if let Some(canonical_path) = canonical_paths.get(&key) {
+                    let duplicate = staging.join(
+                        pmem.snapshot_path
+                            .strip_prefix(final_destination)
+                            .context("PMEM snapshot path is outside destination")?,
+                    );
+                    fs::remove_file(&duplicate).with_context(|| {
+                        format!(
+                            "remove duplicate PMEM snapshot file {}",
+                            duplicate.display()
+                        )
+                    })?;
+                    artifact.files.retain(|path| path != &duplicate);
+                    pmem.snapshot_path = canonical_path.clone();
+                } else {
+                    canonical_paths.insert(key, pmem.snapshot_path.clone());
+                }
+            }
+            continue;
+        }
+        let readonly_disk = artifact
+            .readonly_disk
+            .as_mut()
+            .context("snapshot rootfs has no readonly storage")?;
+        let key = (false, readonly_disk.live_path.clone());
+        let Some(canonical_path) = canonical_paths.get(&key) else {
+            canonical_paths.insert(key, readonly_disk.snapshot_path.clone());
             continue;
         };
 
@@ -105,7 +137,7 @@ fn canonicalize_shared_readonly_artifacts(
         artifact
             .files
             .retain(|path| !duplicate_files.contains(path));
-        artifact.readonly_disk.snapshot_path = canonical_path.clone();
+        readonly_disk.snapshot_path = canonical_path.clone();
     }
 
     Ok(())
@@ -396,6 +428,50 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn canonicalizes_individual_shared_pmem_layers() {
+        let staging = tempfile::tempdir().unwrap();
+        let published = Path::new("/published");
+        let mut artifacts = Vec::new();
+        for name in ["first", "second"] {
+            let directory = staging.path().join(name);
+            fs::create_dir(&directory).unwrap();
+            let files = ["shared.erofs", "unique.erofs"].map(|file| {
+                let path = directory.join(file);
+                fs::write(&path, file.as_bytes()).unwrap();
+                path
+            });
+            artifacts.push(RootfsSnapshotArtifacts {
+                cri_name: name.into(),
+                source_host_id: name.into(),
+                snapshot_guest_id: name.into(),
+                readonly_disk: None,
+                pmem_devices: files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| SnapshotDiskPath {
+                        live_path: if index == 0 {
+                            "/live/shared.erofs".into()
+                        } else {
+                            PathBuf::from(format!("/live/{name}.erofs"))
+                        },
+                        snapshot_path: published.join(path.strip_prefix(staging.path()).unwrap()),
+                    })
+                    .collect(),
+                writable_disk: None,
+                files: files.to_vec(),
+            });
+        }
+        canonicalize_shared_readonly_artifacts(&mut artifacts, staging.path(), published).unwrap();
+        assert_eq!(
+            artifacts[0].pmem_devices[0].snapshot_path,
+            artifacts[1].pmem_devices[0].snapshot_path
+        );
+        assert_eq!(artifacts[1].files.len(), 1);
+        assert!(!staging.path().join("second/shared.erofs").exists());
+        assert!(staging.path().join("second/unique.erofs").is_file());
+    }
+
     struct TestRootfs {
         host_id: Option<String>,
         snapshot: Option<RootfsSnapshotArtifacts>,
@@ -441,10 +517,11 @@ mod tests {
             cri_name: name.to_string(),
             source_host_id: host_id.to_string(),
             snapshot_guest_id: format!("guest-{host_id}"),
-            readonly_disk: SnapshotDiskPath {
+            readonly_disk: Some(SnapshotDiskPath {
                 live_path: PathBuf::from(format!("/live/{host_id}.img")),
                 snapshot_path: PathBuf::from(format!("/snapshot/{host_id}.img")),
-            },
+            }),
+            pmem_devices: Vec::new(),
             writable_disk: None,
             files: Vec::new(),
         }
@@ -508,14 +585,15 @@ mod tests {
                 cri_name: name.to_string(),
                 source_host_id: host_id.to_string(),
                 snapshot_guest_id: format!("guest-{name}"),
-                readonly_disk: SnapshotDiskPath {
+                readonly_disk: Some(SnapshotDiskPath {
                     live_path: "/live/shared.erofs".into(),
                     snapshot_path: published
                         .path()
                         .join("containers")
                         .join(host_id)
                         .join("lower-0000.erofs"),
-                },
+                }),
+                pmem_devices: Vec::new(),
                 writable_disk: Some(SnapshotDiskPath {
                     live_path: PathBuf::from(format!("/live/{host_id}.img")),
                     snapshot_path: published
@@ -532,8 +610,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            artifacts[1].readonly_disk.snapshot_path,
-            artifacts[0].readonly_disk.snapshot_path
+            artifacts[1].readonly_disk.as_ref().unwrap().snapshot_path,
+            artifacts[0].readonly_disk.as_ref().unwrap().snapshot_path
         );
         assert!(artifacts[0].files[0].is_file());
         assert!(artifacts[0].files[1].is_file());

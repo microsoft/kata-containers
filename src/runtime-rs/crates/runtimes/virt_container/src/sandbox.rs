@@ -111,7 +111,7 @@ use tracing::instrument;
 pub(crate) const VIRTCONTAINER: &str = "virt_container";
 const VMM_START_TIMEOUT_SECS: i32 = 10_000;
 const SNAPSHOT_MANIFEST_FILE: &str = "kata-snapshot.json";
-const SNAPSHOT_MANIFEST_FORMAT_VERSION: u32 = 1;
+const SNAPSHOT_MANIFEST_FORMAT_VERSION: u32 = 2;
 const RESTORE_WORKSPACE_DIR: &str = ".restore";
 const RESTORE_WORKSPACE_RECORD: &str = "restore-workspace";
 
@@ -133,10 +133,34 @@ struct SnapshotLiveContainerManifest {
     oci_identity_version: u32,
     oci_identity_sha256: String,
     node_local_mounts: Vec<SnapshotMountManifest>,
-    readonly_disk_id: String,
-    readonly_disk: String,
+    readonly_disk_id: Option<String>,
+    readonly_disk: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pmem_devices: Vec<SnapshotPmemDeviceManifest>,
     writable_disk_id: Option<String>,
     writable_disk: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotPmemDeviceManifest {
+    id: String,
+    path: String,
+    guest_device_index: u64,
+}
+
+impl SnapshotLiveContainerManifest {
+    fn readonly_devices(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.readonly_disk_id
+            .iter()
+            .zip(self.readonly_disk.iter())
+            .map(|(id, path)| (id.as_str(), path.as_str(), false))
+            .chain(
+                self.pmem_devices
+                    .iter()
+                    .map(|device| (device.id.as_str(), device.path.as_str(), true)),
+            )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -233,13 +257,18 @@ fn snapshot_file_manifest(root: &Path, path: &Path) -> Result<SnapshotFileManife
     })
 }
 
-fn snapshot_disk_id(config: &serde_json::Value, path: &Path) -> Result<String> {
+fn snapshot_device_id(
+    config: &serde_json::Value,
+    path: &Path,
+    collection: &str,
+    path_key: &str,
+) -> Result<String> {
     let matches = config
-        .get("disks")
+        .get(collection)
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow!("snapshot config missing disks"))?
+        .ok_or_else(|| anyhow!("snapshot config missing {collection}"))?
         .iter()
-        .filter(|disk| disk.get("path").and_then(serde_json::Value::as_str) == path.to_str())
+        .filter(|disk| disk.get(path_key).and_then(serde_json::Value::as_str) == path.to_str())
         .collect::<Vec<_>>();
     if matches.len() != 1 {
         return Err(anyhow!(
@@ -389,7 +418,7 @@ fn load_restore_manifest(snapshot_dir: &Path, package_version: &str) -> Result<S
             )
         })?;
     let manifest: SnapshotManifest = match format_version.format_version {
-        SNAPSHOT_MANIFEST_FORMAT_VERSION => serde_json::from_slice(&manifest_data)
+        1 | SNAPSHOT_MANIFEST_FORMAT_VERSION => serde_json::from_slice(&manifest_data)
             .with_context(|| format!("parse snapshot manifest {}", manifest_path.display()))?,
         version => {
             return Err(anyhow!(
@@ -444,7 +473,12 @@ fn load_restore_manifest(snapshot_dir: &Path, package_version: &str) -> Result<S
             || !valid_sha256_digest(&container.oci_identity_sha256)
             || !host_ids.insert(container.source_host_id.as_str())
             || !guest_ids.insert(container.snapshot_guest_id.as_str())
-            || container.readonly_disk_id.trim().is_empty()
+            || container.readonly_disk_id.is_some() != container.readonly_disk.is_some()
+            || container.readonly_disk.is_some() == !container.pmem_devices.is_empty()
+            || (manifest.format_version == 1 && !container.pmem_devices.is_empty())
+            || container
+                .readonly_devices()
+                .any(|(id, _, _)| id.trim().is_empty())
             || container.writable_disk_id.is_some() != container.writable_disk.is_some()
             || container
                 .writable_disk_id
@@ -485,7 +519,21 @@ fn load_restore_manifest(snapshot_dir: &Path, package_version: &str) -> Result<S
                 return Err(anyhow!("snapshot node-local mount mapping is invalid"));
             }
         }
-        for disk in std::iter::once(container.readonly_disk.as_str())
+        let mut device_ids = HashSet::new();
+        for id in container
+            .readonly_devices()
+            .map(|(id, _, _)| id)
+            .chain(container.writable_disk_id.as_deref())
+        {
+            if !device_ids.insert(id) {
+                return Err(anyhow!(
+                    "snapshot container contains duplicate device ID {id}"
+                ));
+            }
+        }
+        for disk in container
+            .readonly_devices()
+            .map(|(_, path, _)| path)
             .chain(container.writable_disk.as_deref())
         {
             validated_snapshot_file(snapshot_dir, Path::new(disk))?;
@@ -562,18 +610,28 @@ fn prepare_restore_source(
 
     let mut replacements = HashMap::<String, PathBuf>::new();
     let mut private_writable_ids = HashSet::new();
+    let mut pmem_ids = HashSet::new();
+    let mut device_transports = HashMap::new();
     for container in &manifest.live_containers {
-        let readonly = validated_snapshot_file(snapshot_dir, Path::new(&container.readonly_disk))?;
-        match replacements.get(&container.readonly_disk_id) {
-            Some(existing) if existing != &readonly => {
-                return Err(anyhow!(
-                    "snapshot disk ID {} maps to conflicting paths",
-                    container.readonly_disk_id
-                ));
+        for (id, path, pmem) in container.readonly_devices() {
+            let readonly = validated_snapshot_file(snapshot_dir, Path::new(path))?;
+            if device_transports
+                .insert(id.to_string(), pmem)
+                .is_some_and(|previous| previous != pmem)
+            {
+                return Err(anyhow!("snapshot device {id} has conflicting transports"));
             }
-            Some(_) => {}
-            None => {
-                replacements.insert(container.readonly_disk_id.clone(), readonly);
+            if pmem {
+                pmem_ids.insert(id.to_string());
+            }
+            match replacements.get(id) {
+                Some(existing) if existing != &readonly => {
+                    return Err(anyhow!("snapshot disk ID {} maps to conflicting paths", id));
+                }
+                Some(_) => {}
+                None => {
+                    replacements.insert(id.to_string(), readonly);
+                }
             }
         }
         if let (Some(writable_id), Some(writable)) = (
@@ -603,34 +661,67 @@ fn prepare_restore_source(
 
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&private_config_path)?)
         .context("parse private restore config")?;
-    let disks = config
-        .get_mut("disks")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| anyhow!("snapshot config missing disks"))?;
     let mut rewritten = HashSet::new();
-    for disk in disks {
-        let Some(id) = disk
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-        else {
+    for (collection, path_key, pmem) in [("disks", "path", false), ("pmem", "file", true)] {
+        if pmem
+            && config
+                .get(collection)
+                .is_none_or(serde_json::Value::is_null)
+            && pmem_ids.is_empty()
+        {
             continue;
-        };
-        let Some(path) = replacements.get(&id) else {
-            continue;
-        };
-        if !rewritten.insert(id.clone()) {
-            return Err(anyhow!("snapshot config contains duplicate disk ID {id}"));
         }
-        let disk = disk
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("snapshot config has invalid disk"))?;
-        disk.insert(
-            "path".to_string(),
-            serde_json::Value::String(path.display().to_string()),
-        );
-        if private_writable_ids.contains(&id) {
-            disk.insert("sparse".to_string(), serde_json::Value::Bool(true));
+        let disks = config
+            .get_mut(collection)
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| anyhow!("snapshot config missing {collection}"))?;
+        for disk in disks {
+            let Some(id) = disk
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            else {
+                if pmem {
+                    return Err(anyhow!("snapshot config PMEM device has no ID"));
+                }
+                continue;
+            };
+            let Some(path) = replacements.get(&id) else {
+                if pmem {
+                    return Err(anyhow!(
+                        "snapshot config references unlisted PMEM device {id}"
+                    ));
+                }
+                continue;
+            };
+            if pmem != pmem_ids.contains(&id) {
+                return Err(anyhow!("snapshot device {id} has conflicting transports"));
+            }
+            if pmem {
+                if disk
+                    .get(path_key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(anyhow!(
+                        "snapshot config PMEM device {id} has no backing file"
+                    ));
+                }
+                resource::rootfs::snapshot::validate_pmem_snapshot_device(disk, path)?;
+            }
+            if !rewritten.insert(id.clone()) {
+                return Err(anyhow!("snapshot config contains duplicate disk ID {id}"));
+            }
+            let disk = disk
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("snapshot config has invalid disk"))?;
+            disk.insert(
+                path_key.to_string(),
+                serde_json::Value::String(path.display().to_string()),
+            );
+            if private_writable_ids.contains(&id) {
+                disk.insert("sparse".to_string(), serde_json::Value::Bool(true));
+            }
         }
     }
     let expected = replacements.keys().cloned().collect::<HashSet<_>>();
@@ -727,10 +818,19 @@ fn restored_rootfs_configs(
         .iter()
         .map(|container| {
             let prefix = PathBuf::from("containers").join(&container.source_host_id);
-            let readonly = PathBuf::from(&container.readonly_disk);
+            let readonly = container.readonly_disk.as_ref().map(PathBuf::from);
             let readonly_prefix = readonly
-                .parent()
-                .ok_or_else(|| anyhow!("snapshot readonly disk has no parent"))?;
+                .as_ref()
+                .map(|path| {
+                    path.parent()
+                        .ok_or_else(|| anyhow!("snapshot readonly disk has no parent"))
+                })
+                .transpose()?;
+            let pmem_paths = container
+                .pmem_devices
+                .iter()
+                .map(|device| PathBuf::from(&device.path))
+                .collect::<HashSet<_>>();
             let writable = container.writable_disk.as_ref().map(PathBuf::from);
             let private_writable = writable.as_ref().map(|_| {
                 private_dir
@@ -743,8 +843,13 @@ fn restored_rootfs_configs(
                 .iter()
                 .map(|file| PathBuf::from(&file.path))
                 .filter(|path| {
-                    path.starts_with(&prefix)
-                        || (path.starts_with(readonly_prefix) && !writable_disks.contains(path))
+                    if !pmem_paths.is_empty() {
+                        pmem_paths.contains(path) || writable.as_ref() == Some(path)
+                    } else {
+                        path.starts_with(&prefix)
+                            || (readonly_prefix.is_some_and(|prefix| path.starts_with(prefix))
+                                && !writable_disks.contains(path))
+                    }
                 })
                 .map(|path| {
                     if writable.as_ref() == Some(&path) {
@@ -762,10 +867,17 @@ fn restored_rootfs_configs(
                 cri_name: container.cri_name.clone(),
                 host_id: container.source_host_id.clone(),
                 guest_id: container.snapshot_guest_id.clone(),
-                device_ids: std::iter::once(container.readonly_disk_id.clone())
+                device_ids: container
+                    .readonly_devices()
+                    .map(|(id, _, _)| id.to_string())
                     .chain(container.writable_disk_id.clone())
                     .collect(),
-                readonly_disk: snapshot_dir.join(readonly),
+                readonly_disk: readonly.map(|path| snapshot_dir.join(path)),
+                pmem_devices: container
+                    .pmem_devices
+                    .iter()
+                    .map(|device| snapshot_dir.join(&device.path))
+                    .collect(),
                 writable_disk: private_writable,
                 files,
             })
@@ -985,8 +1097,9 @@ mod snapshot_manifest_tests {
                 oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
                 oci_identity_sha256: format!("sha256:{}", "1".repeat(64)),
                 node_local_mounts: Vec::new(),
-                readonly_disk_id: "ro".to_string(),
-                readonly_disk: "containers/source/rootfs.vmdk".to_string(),
+                readonly_disk_id: Some("ro".to_string()),
+                readonly_disk: Some("containers/source/rootfs.vmdk".to_string()),
+                pmem_devices: Vec::new(),
                 writable_disk_id: Some("rw".to_string()),
                 writable_disk: Some("containers/source/rwlayer.img".to_string()),
             }],
@@ -1048,8 +1161,9 @@ mod snapshot_manifest_tests {
                 oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
                 oci_identity_sha256: format!("sha256:{}", "2".repeat(64)),
                 node_local_mounts: Vec::new(),
-                readonly_disk_id: "app-ro".to_string(),
-                readonly_disk: "containers/host-app/rootfs.vmdk".to_string(),
+                readonly_disk_id: Some("app-ro".to_string()),
+                readonly_disk: Some("containers/host-app/rootfs.vmdk".to_string()),
+                pmem_devices: Vec::new(),
                 writable_disk_id: None,
                 writable_disk: None,
             }],
@@ -1083,10 +1197,19 @@ mod snapshot_manifest_tests {
         });
 
         assert_eq!(
-            snapshot_disk_id(&config, Path::new("/snapshot/containers/app/rootfs.vmdk")).unwrap(),
+            snapshot_device_id(
+                &config,
+                Path::new("/snapshot/containers/app/rootfs.vmdk"),
+                "disks",
+                "path"
+            )
+            .unwrap(),
             "app-ro"
         );
-        assert!(snapshot_disk_id(&config, Path::new("/snapshot/missing.img")).is_err());
+        assert!(
+            snapshot_device_id(&config, Path::new("/snapshot/missing.img"), "disks", "path")
+                .is_err()
+        );
 
         let duplicate = serde_json::json!({
             "disks": [
@@ -1094,7 +1217,129 @@ mod snapshot_manifest_tests {
                 {"id": "second", "path": "/snapshot/disk.img"}
             ]
         });
-        assert!(snapshot_disk_id(&duplicate, Path::new("/snapshot/disk.img")).is_err());
+        assert!(
+            snapshot_device_id(&duplicate, Path::new("/snapshot/disk.img"), "disks", "path")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn restores_shared_pmem_images_after_snapshot_move_and_rejects_bad_config() {
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join("original");
+        fs::create_dir(&original).unwrap();
+        let mut manifest = write_restore_fixture(&original);
+        let config_path = original.join("clh/config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["disks"].as_array_mut().unwrap().remove(0);
+        let mut pmem = Vec::new();
+        for index in 0..2 {
+            let path = format!("containers/source/lower-{index}.erofs");
+            fs::File::create(original.join(&path))
+                .unwrap()
+                .set_len(2097152)
+                .unwrap();
+            let id = format!("pmem{index}");
+            pmem.push(serde_json::json!({
+                "id": id, "file": original.join(&path), "size": 2097152, "discard_writes": true
+            }));
+            manifest.live_containers[0]
+                .pmem_devices
+                .push(SnapshotPmemDeviceManifest {
+                    id,
+                    path: path.clone(),
+                    guest_device_index: index,
+                });
+            manifest.files.push(SnapshotFileManifest {
+                path,
+                size: 2097152,
+            });
+        }
+        config["pmem"] = serde_json::Value::Array(pmem);
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        manifest.live_containers[0].readonly_disk_id = None;
+        manifest.live_containers[0].readonly_disk = None;
+        let mut shared: SnapshotLiveContainerManifest =
+            serde_json::from_value(serde_json::to_value(&manifest.live_containers[0]).unwrap())
+                .unwrap();
+        shared.cri_name = "app".into();
+        shared.source_host_id = "source-app".into();
+        shared.snapshot_guest_id = "guest-app".into();
+        shared.writable_disk_id = None;
+        shared.writable_disk = None;
+        manifest.live_containers.push(shared);
+        for file in &mut manifest.files {
+            file.size = fs::metadata(original.join(&file.path)).unwrap().len();
+        }
+        fs::write(
+            original.join(SNAPSHOT_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let moved = parent.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        let manifest = load_restore_manifest(&moved, TEST_PACKAGE_VERSION).unwrap();
+        let private = parent.path().join("private");
+        let restored = prepare_restore_source(&moved, &private, &manifest).unwrap();
+        let restored_config: serde_json::Value =
+            serde_json::from_slice(&fs::read(restored.join("config.json")).unwrap()).unwrap();
+        for index in 0..2 {
+            assert_eq!(
+                restored_config["pmem"][index]["file"],
+                moved
+                    .join(format!("containers/source/lower-{index}.erofs"))
+                    .display()
+                    .to_string()
+            );
+            assert_eq!(restored_config["pmem"][index]["discard_writes"], true);
+        }
+        fs::write(
+            private.join("containers/source/rwlayer.img"),
+            b"private change",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(moved.join("containers/source/rwlayer.img")).unwrap(),
+            b"writable"
+        );
+
+        for (index, key, value) in [
+            (0, "id", serde_json::Value::Null),
+            (1, "id", serde_json::json!("unlisted")),
+            (2, "file", serde_json::Value::Null),
+            (3, "discard_writes", serde_json::json!(false)),
+            (4, "size", serde_json::json!(4096)),
+        ] {
+            let mut invalid = config.clone();
+            invalid["pmem"][0][key] = value;
+            fs::write(
+                moved.join("clh/config.json"),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert!(prepare_restore_source(
+                &moved,
+                &parent.path().join(format!("invalid-{index}")),
+                &manifest
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_version_one_block_snapshots() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let mut manifest = write_restore_fixture(snapshot.path());
+        manifest.format_version = 1;
+        fs::write(
+            snapshot.path().join(SNAPSHOT_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).unwrap();
+        let private = tempfile::tempdir().unwrap();
+        prepare_restore_source(snapshot.path(), &private.path().join("target"), &loaded).unwrap();
     }
 
     #[test]
@@ -1108,10 +1353,13 @@ mod snapshot_manifest_tests {
         .unwrap();
 
         let loaded = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).unwrap();
-        assert_eq!(loaded.live_containers[0].readonly_disk_id, "ro");
+        assert_eq!(
+            loaded.live_containers[0].readonly_disk_id.as_deref(),
+            Some("ro")
+        );
 
         let mut invalid = manifest;
-        invalid.live_containers[0].readonly_disk_id.clear();
+        invalid.live_containers[0].readonly_disk_id = Some(String::new());
         fs::write(
             snapshot.path().join(SNAPSHOT_MANIFEST_FILE),
             serde_json::to_vec(&invalid).unwrap(),
@@ -1237,8 +1485,9 @@ mod snapshot_manifest_tests {
                 oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
                 oci_identity_sha256: format!("sha256:{}", "2".repeat(64)),
                 node_local_mounts: Vec::new(),
-                readonly_disk_id: "ro".to_string(),
-                readonly_disk: "containers/source/rootfs.vmdk".to_string(),
+                readonly_disk_id: Some("ro".to_string()),
+                readonly_disk: Some("containers/source/rootfs.vmdk".to_string()),
+                pmem_devices: Vec::new(),
                 writable_disk_id: Some("app-rw".to_string()),
                 writable_disk: Some("containers/source-app/rwlayer.img".to_string()),
             });
@@ -1275,7 +1524,7 @@ mod snapshot_manifest_tests {
         let shared_readonly = snapshot.path().join("containers/source/rootfs.vmdk");
         assert_eq!(rootfs_configs.len(), 2);
         for rootfs in &rootfs_configs {
-            assert_eq!(rootfs.readonly_disk, shared_readonly);
+            assert_eq!(rootfs.readonly_disk.as_ref(), Some(&shared_readonly));
             assert!(rootfs.files.contains(&shared_readonly));
         }
         let app = rootfs_configs
@@ -1537,6 +1786,26 @@ impl VirtSandbox {
         let result: Result<()> = async {
             record_restore_workspace(&run_dir, &private_dir)?;
             let restore_source = prepare_restore_source(&snapshot_dir, &private_dir, &manifest)?;
+            self.resource_manager
+                .get_device_manager()
+                .await
+                .write()
+                .await
+                .register_restored_pmem_devices(
+                    manifest
+                        .live_containers
+                        .iter()
+                        .flat_map(|container| {
+                            container.pmem_devices.iter().map(|device| {
+                                (
+                                    device.id.clone(),
+                                    snapshot_dir.join(&device.path),
+                                    device.guest_device_index,
+                                )
+                            })
+                        })
+                        .collect(),
+                )?;
             self.resource_manager
                 .register_restored_rootfs(restored_rootfs_configs(
                     &snapshot_dir,
@@ -2707,7 +2976,7 @@ impl VirtSandbox {
         // 1. stop health RPCs and pause containers while the agent is reachable;
         // 2. drain writes, so no new RPC can start;
         // 3. pause the VM, then close the host side of the agent connections.
-        let operation: Result<Vec<resource::rootfs::RootfsSnapshotArtifacts>> = async {
+        let operation: Result<_> = async {
             self.monitor.suspend().await;
             monitor_suspended = true;
             for container in &inventory.live_containers {
@@ -2771,7 +3040,15 @@ impl VirtSandbox {
             }
             let persist_destination = staging.join("runtime-state.json");
             reflink_copy_0600(&persist_source, &persist_destination)?;
-            Ok(artifacts)
+            let pmem_indices = self
+                .resource_manager
+                .get_device_manager()
+                .await
+                .read()
+                .await
+                .snapshot_pmem_device_indices()
+                .await?;
+            Ok((artifacts, pmem_indices))
         }
         .await;
 
@@ -2839,7 +3116,7 @@ impl VirtSandbox {
 
         // Never publish an artifact unless both capture and source recovery
         // succeeded. A failed recovery is a failed snapshot transaction.
-        let artifacts = match (operation, recovery_error) {
+        let (artifacts, pmem_indices) = match (operation, recovery_error) {
             (Ok(artifacts), None) => artifacts,
             (Err(primary), None) => {
                 let _ = fs::remove_dir_all(&staging);
@@ -2937,18 +3214,60 @@ impl VirtSandbox {
                                 guest_source: mount.guest_source.clone(),
                             })
                             .collect(),
-                        readonly_disk_id: snapshot_disk_id(
-                            &clh_config,
-                            &artifact.readonly_disk.snapshot_path,
-                        )?,
-                        readonly_disk: relative_snapshot_path(
-                            destination,
-                            &artifact.readonly_disk.snapshot_path,
-                        )?,
+                        readonly_disk_id: artifact
+                            .readonly_disk
+                            .as_ref()
+                            .map(|disk| {
+                                snapshot_device_id(
+                                    &clh_config,
+                                    &disk.snapshot_path,
+                                    "disks",
+                                    "path",
+                                )
+                            })
+                            .transpose()?,
+                        readonly_disk: artifact
+                            .readonly_disk
+                            .as_ref()
+                            .map(|disk| relative_snapshot_path(destination, &disk.snapshot_path))
+                            .transpose()?,
+                        pmem_devices: artifact
+                            .pmem_devices
+                            .iter()
+                            .map(|device| -> Result<SnapshotPmemDeviceManifest> {
+                                Ok(SnapshotPmemDeviceManifest {
+                                    guest_device_index: *pmem_indices
+                                        .get(&device.live_path)
+                                        .with_context(|| {
+                                            format!(
+                                                "missing guest index for PMEM image {}",
+                                                device.live_path.display()
+                                            )
+                                        })?,
+                                    id: snapshot_device_id(
+                                        &clh_config,
+                                        &device.snapshot_path,
+                                        "pmem",
+                                        "file",
+                                    )?,
+                                    path: relative_snapshot_path(
+                                        destination,
+                                        &device.snapshot_path,
+                                    )?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
                         writable_disk_id: artifact
                             .writable_disk
                             .as_ref()
-                            .map(|disk| snapshot_disk_id(&clh_config, &disk.snapshot_path))
+                            .map(|disk| {
+                                snapshot_device_id(
+                                    &clh_config,
+                                    &disk.snapshot_path,
+                                    "disks",
+                                    "path",
+                                )
+                            })
                             .transpose()?,
                         writable_disk: artifact
                             .writable_disk

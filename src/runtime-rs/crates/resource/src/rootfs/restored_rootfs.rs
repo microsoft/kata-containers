@@ -22,7 +22,8 @@ pub struct RestoredRootfsConfig {
     pub host_id: String,
     pub guest_id: String,
     pub device_ids: Vec<String>,
-    pub readonly_disk: PathBuf,
+    pub readonly_disk: Option<PathBuf>,
+    pub pmem_devices: Vec<PathBuf>,
     pub writable_disk: Option<PathBuf>,
     pub files: Vec<PathBuf>,
 }
@@ -86,7 +87,8 @@ pub struct RestoredRootfs {
     cri_name: String,
     identity: Arc<RwLock<RestoredRootfsIdentity>>,
     device_ids: Vec<String>,
-    readonly_disk: PathBuf,
+    readonly_disk: Option<PathBuf>,
+    pmem_devices: Vec<PathBuf>,
     writable_disk: Option<PathBuf>,
     files: Vec<PathBuf>,
     device_references: Arc<Mutex<RestoredDeviceReferences>>,
@@ -105,7 +107,14 @@ impl RestoredRootfs {
         {
             return Err(anyhow!("restored rootfs identity is incomplete"));
         }
-        if config.files.is_empty() || !config.readonly_disk.is_file() {
+        if config.files.is_empty()
+            || config.readonly_disk.is_some() == !config.pmem_devices.is_empty()
+            || config
+                .readonly_disk
+                .iter()
+                .chain(config.pmem_devices.iter())
+                .any(|path| !path.is_file() || !config.files.contains(path))
+        {
             return Err(anyhow!("restored rootfs file graph is incomplete"));
         }
         if config
@@ -123,6 +132,7 @@ impl RestoredRootfs {
             })),
             device_ids: config.device_ids,
             readonly_disk: config.readonly_disk,
+            pmem_devices: config.pmem_devices,
             writable_disk: config.writable_disk,
             files: config.files,
             device_references,
@@ -164,7 +174,7 @@ impl Rootfs for RestoredRootfs {
     }
 
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()> {
-        let device_manager = device_manager.read().await;
+        let mut device_manager = device_manager.write().await;
         let mut references = self.device_references.lock().await;
         for device_id in self.device_ids.iter().rev() {
             if references.release(device_id)? {
@@ -210,21 +220,52 @@ impl Rootfs for RestoredRootfs {
         let directory = staging.join("containers").join(&identity.host_id);
         std::fs::create_dir_all(&directory)?;
         let mut copied = Vec::new();
-        for source in &self.files {
-            if self.writable_disk.as_ref() == Some(source) {
-                continue;
-            }
-            let destination = directory.join(Self::file_name(source)?);
+        let mut pmem_devices = Vec::new();
+        for (index, source) in self.pmem_devices.iter().enumerate() {
+            let name = format!("pmem-{index:04}.erofs");
+            let destination = directory.join(&name);
             reflink_copy_0600(source, &destination)
-                .with_context(|| format!("copy restored rootfs artifact {}", source.display()))?;
+                .with_context(|| format!("copy restored PMEM image {}", source.display()))?;
             copied.push(destination);
+            pmem_devices.push(SnapshotDiskPath {
+                live_path: source.clone(),
+                snapshot_path: final_destination
+                    .join("containers")
+                    .join(&identity.host_id)
+                    .join(name),
+            });
         }
-        let readonly_name = Self::file_name(&self.readonly_disk)?;
-        // Confirm the readonly disk was included in the staged file graph.
-        let readonly_staging = directory.join(readonly_name);
-        if !readonly_staging.is_file() {
-            return Err(anyhow!("restored readonly disk was not copied"));
+        if self.readonly_disk.is_some() {
+            for source in &self.files {
+                if self.writable_disk.as_ref() == Some(source) {
+                    continue;
+                }
+                let destination = directory.join(Self::file_name(source)?);
+                reflink_copy_0600(source, &destination).with_context(|| {
+                    format!("copy restored rootfs artifact {}", source.display())
+                })?;
+                copied.push(destination);
+            }
         }
+        let readonly_disk = self
+            .readonly_disk
+            .as_ref()
+            .map(|source| -> Result<SnapshotDiskPath> {
+                let readonly_name = Self::file_name(source)?;
+                // Confirm the readonly disk was included in the staged file graph.
+                let readonly_staging = directory.join(readonly_name);
+                if !readonly_staging.is_file() {
+                    return Err(anyhow!("restored readonly disk was not copied"));
+                }
+                Ok(SnapshotDiskPath {
+                    live_path: source.clone(),
+                    snapshot_path: final_destination
+                        .join("containers")
+                        .join(&identity.host_id)
+                        .join(readonly_name),
+                })
+            })
+            .transpose()?;
         let writable = self
             .writable_disk
             .as_ref()
@@ -249,15 +290,8 @@ impl Rootfs for RestoredRootfs {
             cri_name: self.cri_name.clone(),
             source_host_id: identity.host_id.clone(),
             snapshot_guest_id: identity.guest_id.clone(),
-            readonly_disk: SnapshotDiskPath {
-                // Current packaged disk path referenced by the restored CLH config.
-                live_path: self.readonly_disk.clone(),
-                // Path CLH will use after staging is published atomically.
-                snapshot_path: final_destination
-                    .join("containers")
-                    .join(&identity.host_id)
-                    .join(readonly_name),
-            },
+            readonly_disk,
+            pmem_devices,
             writable_disk: writable,
             files: copied,
         }))
@@ -278,7 +312,8 @@ mod tests {
             host_id: format!("{cri_name}-host"),
             guest_id: format!("{cri_name}-guest"),
             device_ids: device_ids.iter().map(|id| (*id).to_string()).collect(),
-            readonly_disk: readonly.clone(),
+            readonly_disk: Some(readonly.clone()),
+            pmem_devices: Vec::new(),
             writable_disk: None,
             files: vec![readonly],
         }
@@ -316,6 +351,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recursive_pmem_snapshot_preserves_layers_with_identical_basenames() {
+        let source = tempfile::tempdir().unwrap();
+        let mut layers = Vec::new();
+        for name in ["first", "second"] {
+            let directory = source.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            let layer = directory.join("lower-0000.erofs");
+            std::fs::write(&layer, name.as_bytes()).unwrap();
+            layers.push(layer);
+        }
+        let rootfs = RestoredRootfs::from_configs(vec![RestoredRootfsConfig {
+            cri_name: "app".into(),
+            host_id: "old-host".into(),
+            guest_id: "stable-guest".into(),
+            device_ids: vec!["pmem0".into(), "pmem1".into()],
+            readonly_disk: None,
+            pmem_devices: layers.clone(),
+            writable_disk: None,
+            files: layers.clone(),
+        }])
+        .unwrap()
+        .remove(0);
+        rootfs.rebind_restored("new-host").await.unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let published = Path::new("/published");
+        let artifact = rootfs
+            .snapshot_artifacts(staging.path(), published)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(artifact.source_host_id, "new-host");
+        assert_eq!(artifact.snapshot_guest_id, "stable-guest");
+        assert!(artifact.readonly_disk.is_none());
+        assert_eq!(artifact.pmem_devices.len(), 2);
+        assert_ne!(
+            artifact.pmem_devices[0].snapshot_path,
+            artifact.pmem_devices[1].snapshot_path
+        );
+        drop(source);
+        for (index, expected) in ["first", "second"].iter().enumerate() {
+            let path = staging.path().join(
+                artifact.pmem_devices[index]
+                    .snapshot_path
+                    .strip_prefix(published)
+                    .unwrap(),
+            );
+            assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[tokio::test]
     async fn recursive_snapshot_rekeys_host_but_preserves_guest_id() {
         let source = tempfile::tempdir().unwrap();
         let source_container = source.path().join("containers/source-id");
@@ -333,7 +419,8 @@ mod tests {
             host_id: "source-host".to_string(),
             guest_id: "stable-guest".to_string(),
             device_ids: vec!["readonly".to_string(), "writable".to_string()],
-            readonly_disk: descriptor.clone(),
+            readonly_disk: Some(descriptor.clone()),
+            pmem_devices: Vec::new(),
             writable_disk: Some(writable.clone()),
             files: vec![lower, descriptor.clone(), writable.clone()],
         }])
@@ -358,9 +445,12 @@ mod tests {
             );
         }
         assert_eq!(artifacts.snapshot_guest_id, "stable-guest");
-        assert_eq!(artifacts.readonly_disk.live_path, descriptor);
         assert_eq!(
-            artifacts.readonly_disk.snapshot_path,
+            artifacts.readonly_disk.as_ref().unwrap().live_path,
+            descriptor
+        );
+        assert_eq!(
+            artifacts.readonly_disk.as_ref().unwrap().snapshot_path,
             published.join("containers/target-host/rootfs.vmdk")
         );
         assert_eq!(
