@@ -313,6 +313,7 @@ impl VirtSandbox {
                 checkpoint_path: prepare.checkpoint_path,
                 options: prepare.options,
                 manifest,
+                artifact_dir: restore_dir,
             });
         }
 

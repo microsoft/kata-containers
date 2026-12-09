@@ -67,6 +67,7 @@ pub(super) struct PendingRestore {
     checkpoint_path: String,
     options: HashMap<String, String>,
     manifest: CheckpointManifest,
+    artifact_dir: PathBuf,
 }
 
 #[derive(Default)]

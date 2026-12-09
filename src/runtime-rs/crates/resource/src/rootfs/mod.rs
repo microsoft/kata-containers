@@ -40,6 +40,10 @@ pub trait Rootfs: Send + Sync {
     async fn get_storage(&self) -> Option<Vec<Storage>>;
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()>;
     async fn get_device_ids(&self) -> Result<Vec<String>>;
+    /// Runtime-owned backing files that must travel with a checkpoint.
+    async fn get_checkpoint_helpers(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 #[derive(Default)]
@@ -198,6 +202,7 @@ impl RootFsResource {
         &self,
         device_manager: &RwLock<DeviceManager>,
         device_ids: &[String],
+        helper_paths: &[std::path::PathBuf],
     ) -> Result<Arc<dyn Rootfs>> {
         if device_ids.is_empty() || device_ids.iter().any(String::is_empty) {
             return Err(anyhow!("restored block rootfs device ID is empty"));
@@ -219,7 +224,10 @@ impl RootFsResource {
             ));
         }
 
-        let rootfs: Arc<dyn Rootfs> = Arc::new(RestoredBlockRootfs::new(device_ids.to_vec()));
+        let rootfs: Arc<dyn Rootfs> = Arc::new(RestoredBlockRootfs::new(
+            device_ids.to_vec(),
+            helper_paths.to_vec(),
+        ));
         self.inner.write().await.rootfs.push(rootfs.clone());
 
         Ok(rootfs)

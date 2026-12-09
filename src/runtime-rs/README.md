@@ -89,6 +89,83 @@ Communication with guest OS agent via ttRPC. Supports `KataAgent` for full conta
 
 State serialization to disk for sandbox recovery after restart. Stores `state.json` under `/run/kata/<sandbox-id>/`.
 
+## Workload checkpoint rootfs contract
+
+QEMU workload checkpoint/restore supports one raw writable rootfs disk and,
+optionally, one read-only raw or structured VMDK lower disk per container.
+VMDK checkpoint/restore is not yet supported by Cloud Hypervisor or Dragonball.
+This does not change ordinary VMDK container startup support.
+
+The writable disk is saved as a sparse artifact. For a VMDK lower, the
+checkpoint records ordered extents and backing identities, and includes the
+runtime-generated GPT and padding files. It does not copy immutable EROFS
+layers. Preserving the generated metadata retains partition identifiers and
+the guest-visible disk layout across restore.
+
+The caller supplies the `io.katacontainers.checkpoint.rootfs.immutable` RPC
+option as a JSON-encoded array. The existing raw-lower form remains:
+
+```json
+[
+  {
+    "checkpoint_key": "app",
+    "size": 4096,
+    "sha256": "<64 hexadecimal characters>"
+  }
+]
+```
+
+For VMDK, replace the single-file identity with `layers`:
+
+```json
+[
+  {
+    "checkpoint_key": "app",
+    "layers": [
+      {
+        "path": "/snapshotter/snapshots/10/layer.erofs",
+        "size": 4096,
+        "sha256": "<64 hexadecimal characters>"
+      },
+      {
+        "path": "/snapshotter/snapshots/11/layer.erofs",
+        "size": 8192,
+        "sha256": "<64 hexadecimal characters>"
+      }
+    ]
+  }
+]
+```
+
+`checkpoint_key` is the container name. Layer entries follow the first
+appearance of each distinct external backing file in the VMDK extent list;
+runtime-owned GPT and padding backings are excluded. Repeated extents
+referencing the same file require only one entry.
+
+At checkpoint, paths must match the attached backing files. At restore,
+keep the layer order, sizes, and hashes, but resolve paths to the available
+files on the restore host. Raw-lower restore instead adds `path` to its
+single-file identity. All external lower files must be regular,
+non-symlink files with write permission bits cleared.
+
+Supply these resolutions in `CreateSandbox.prepare_restore.options`
+before the restored sandbox starts, and supply the same options in the
+later restore RPC. The later task creates adopt the reconstructed disks;
+their rootfs mounts do not supply the early backing inventory.
+
+The caller must make layers available, verify their contents, and retain
+them for the restored VM's lifetime. Kata checks supplied identities and
+file metadata; it does not pull layers, establish snapshotter leases, or
+compute their content hashes. A dm-verity root hash is not a replacement
+for the whole-file SHA-256 identity in this contract. The Kubernetes and
+containerd integration must supply this inventory; the runtime change
+alone does not provide it.
+
+New checkpoints use manifest version 4. Version 3 checkpoints with raw
+lowers remain readable. Restores place helper files in private restore
+storage and retain their ownership for subsequent checkpoints. Shared
+EROFS layer files are not removed during cleanup.
+
 ## Build from Source and Install
 
 ### Prerequisites

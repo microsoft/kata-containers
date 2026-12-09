@@ -12,8 +12,8 @@ use common::error::Error as CommonError;
 use common::types::{CheckpointSandboxRequest, RestoreSandboxRequest, RestoredSandboxTask};
 use hypervisor::device::DeviceType;
 use hypervisor::{
-    self, BlockDeviceModern, VmResourceTopology, KATA_BLK_DEV_TYPE, VIRTIO_BLOCK_MMIO,
-    VIRTIO_BLOCK_PCI,
+    self, BlockDeviceModern, BlockSourceFormat, VmResourceTopology, KATA_BLK_DEV_TYPE,
+    VIRTIO_BLOCK_MMIO, VIRTIO_BLOCK_PCI,
 };
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
 use resource::ResourceManager;
@@ -21,9 +21,9 @@ use resource::ResourceManager;
 use crate::factory::template::TemplateIdentity;
 use crate::sandbox::StartMode;
 
-use super::artifacts::{vm, IMMUTABLE_ROOTFS_OPTION};
+use super::artifacts::{vm, vmdk, IMMUTABLE_ROOTFS_OPTION};
 use super::identity::RUNTIME_ASSET_IDENTITY_OPTION;
-use super::manifest::{CheckpointManifest, WORKLOAD_CHECKPOINT_FORMAT_VERSION};
+use super::manifest::CheckpointManifest;
 use super::PendingRestore;
 
 /// Check runtime configuration before checkpoint or restore work begins.
@@ -336,9 +336,8 @@ impl RestoreManifestValidation<'_> {
             .hypervisor_name
             .clone();
 
-        if manifest.format_version != WORKLOAD_CHECKPOINT_FORMAT_VERSION
-            || manifest.hypervisor != hypervisor_name
-        {
+        manifest.validate_format()?;
+        if manifest.hypervisor != hypervisor_name {
             return Err(CommonError::InvalidSandboxOperation(
                 "unsupported workload checkpoint format or hypervisor".to_string(),
             )
@@ -432,12 +431,13 @@ impl RestoreBindingValidation<'_> {
         let source_rootfs = manifest
             .rootfs
             .iter()
-            .map(|rootfs| (rootfs.checkpoint_key.as_str(), rootfs))
+            .enumerate()
+            .map(|(position, rootfs)| (rootfs.checkpoint_key.as_str(), (position, rootfs)))
             .collect::<HashMap<_, _>>();
 
         if source_rootfs.len() != manifest.rootfs.len()
             || source_rootfs.len() != source_tasks.len()
-            || source_rootfs.values().any(|rootfs| {
+            || source_rootfs.values().any(|(_, rootfs)| {
                 rootfs.device_id.is_empty()
                     || rootfs
                         .immutable_lower
@@ -475,14 +475,15 @@ impl RestoreBindingValidation<'_> {
                     ))
                 })?;
 
-            let rootfs = source_rootfs
-                .get(task.checkpoint_key.as_str())
-                .ok_or_else(|| {
-                    CommonError::InvalidSandboxOperation(format!(
-                        "restore task key {} has no rootfs",
-                        task.checkpoint_key
-                    ))
-                })?;
+            let (position, rootfs) =
+                source_rootfs
+                    .get(task.checkpoint_key.as_str())
+                    .ok_or_else(|| {
+                        CommonError::InvalidSandboxOperation(format!(
+                            "restore task key {} has no rootfs",
+                            task.checkpoint_key
+                        ))
+                    })?;
 
             if task.task_id.is_empty() || !new_ids.insert(task.task_id.as_str()) {
                 return Err(CommonError::InvalidSandboxOperation(format!(
@@ -509,6 +510,12 @@ impl RestoreBindingValidation<'_> {
                 checkpoint_key: task.checkpoint_key.clone(),
                 task_id: task.task_id.clone(),
                 rootfs_device_ids,
+                rootfs_helper_paths: rootfs
+                    .immutable_lower
+                    .as_ref()
+                    .and_then(|lower| lower.vmdk.as_ref())
+                    .map(|vmdk| vmdk.helper_paths(&self.pending.artifact_dir, *position))
+                    .unwrap_or_default(),
             });
         }
 
@@ -546,13 +553,18 @@ async fn validate_checkpoint_device_inventory(
     hypervisor_name: &str,
     initrd: &str,
 ) -> Result<()> {
-    // Preserve the existing QEMU device allowlist. Cloud Hypervisor and
-    // Dragonball did not previously impose a VMM-side device allowlist.
-    if hypervisor_name != hypervisor::HYPERVISOR_QEMU {
-        return Ok(());
-    }
-
     for device in devices {
+        if let DeviceType::BlockModern(block) = device {
+            let block = block.lock().await;
+            if matches!(block.config.source, BlockSourceFormat::Vmdk(_)) {
+                vmdk::validate_source(&block.config, hypervisor_name)?;
+                continue;
+            }
+        }
+        // Keep the existing raw-device policy on the other backends.
+        if hypervisor_name != hypervisor::HYPERVISOR_QEMU {
+            continue;
+        }
         match device {
             DeviceType::Vsock(_)
             | DeviceType::HybridVsock(_)
@@ -577,7 +589,8 @@ async fn validate_checkpoint_device_inventory(
                     || !valid_backing
                 {
                     return Err(CommonError::SandboxOperationUnsupported(format!(
-                        "workload checkpoint/restore does not support external device {device}"
+                        "workload checkpoint/restore does not support block device {}: path={}, driver={}, valid_backing={valid_backing}",
+                        block.device_id, path.display(), block.config.driver_option
                     ))
                     .into());
                 }
@@ -623,6 +636,7 @@ fn checkpoint_option_supported(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::manifest::{CheckpointVmdk, VmdkBacking, WORKLOAD_CHECKPOINT_FORMAT_VERSION};
     use super::*;
 
     #[test]
@@ -694,6 +708,44 @@ mod tests {
         );
 
         assert!(RuntimeValidation::validate_config("unsupported-vmm", &qemu).is_err());
+    }
+
+    #[tokio::test]
+    async fn device_inventory_accepts_unmaterialized_vmdk_only_on_qemu() {
+        let directory = tempfile::tempdir().unwrap();
+        let layer = directory.path().join("layer.erofs");
+        fs::write(&layer, vec![0x11; 4096]).unwrap();
+        let descriptor = directory.path().join("absent.vmdk");
+        let mut layout = kata_types::vmdk::VmdkConfig::default();
+        layout.push_extent(layer.to_str().unwrap(), 8, 0);
+        let device = DeviceType::BlockModern(std::sync::Arc::new(tokio::sync::Mutex::new(
+            BlockDeviceModern {
+                device_id: "lower".into(),
+                config: hypervisor::BlockConfigModern {
+                    path_on_host: descriptor.to_str().unwrap().into(),
+                    source: BlockSourceFormat::Vmdk(layout),
+                    is_readonly: true,
+                    driver_option: KATA_BLK_DEV_TYPE.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )));
+        let devices = [device];
+        assert!(!descriptor.exists());
+        validate_checkpoint_device_inventory(&devices, hypervisor::HYPERVISOR_QEMU, "")
+            .await
+            .unwrap();
+        for hypervisor in [
+            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        ] {
+            assert!(
+                validate_checkpoint_device_inventory(&devices, hypervisor, "")
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -793,6 +845,34 @@ mod tests {
         );
         assert_eq!(tasks[0].rootfs_device_ids, ["dev-b"]);
         assert_eq!(tasks[1].rootfs_device_ids, ["dev-a", "lower-a"]);
+    }
+
+    #[tokio::test]
+    async fn restore_mapping_retains_private_helpers_for_the_next_checkpoint() {
+        let (request, mut manifest) = restore_inventory();
+        let lower = manifest.rootfs[0].immutable_lower.as_mut().unwrap();
+        lower.vmdk = Some(CheckpointVmdk {
+            backings: vec![VmdkBacking::Artifact {
+                file: "storage/rootfs-0-lower-0.raw".into(),
+                size: 512,
+            }],
+            extents: Vec::new(),
+        });
+        let pending = pending_restore(&request, manifest);
+        let (_, tasks) = RestoreBindingValidation {
+            request: &request,
+            pending: &pending,
+        }
+        .validate()
+        .await
+        .unwrap();
+        assert!(tasks[0].rootfs_helper_paths.is_empty());
+        assert_eq!(
+            tasks[1].rootfs_helper_paths,
+            [std::path::PathBuf::from(
+                "/private-restore/rootfs-0-lower-0.raw"
+            )]
+        );
     }
 
     #[tokio::test]
@@ -908,6 +988,7 @@ mod tests {
             checkpoint_path: request.checkpoint_path.clone(),
             options: request.options.clone(),
             manifest,
+            artifact_dir: "/private-restore".into(),
         }
     }
 

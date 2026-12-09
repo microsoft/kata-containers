@@ -1344,9 +1344,13 @@ impl ResourceManagerInner {
         Ok(())
     }
 
-    pub async fn adopt_restored_rootfs(&self, device_ids: &[String]) -> Result<Arc<dyn Rootfs>> {
+    pub async fn adopt_restored_rootfs(
+        &self,
+        device_ids: &[String],
+        helper_paths: &[PathBuf],
+    ) -> Result<Arc<dyn Rootfs>> {
         self.rootfs_resource
-            .adopt_restored_block_rootfs(self.device_manager.as_ref(), device_ids)
+            .adopt_restored_block_rootfs(self.device_manager.as_ref(), device_ids, helper_paths)
             .await
     }
 

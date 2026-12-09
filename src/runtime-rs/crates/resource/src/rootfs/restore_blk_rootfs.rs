@@ -7,17 +7,22 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
 use oci_spec::runtime as oci;
+use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 use super::Rootfs;
 
 pub(super) struct RestoredBlockRootfs {
     device_ids: Vec<String>,
+    helper_paths: Vec<PathBuf>,
 }
 
 impl RestoredBlockRootfs {
-    pub(super) fn new(device_ids: Vec<String>) -> Self {
-        Self { device_ids }
+    pub(super) fn new(device_ids: Vec<String>, helper_paths: Vec<PathBuf>) -> Self {
+        Self {
+            device_ids,
+            helper_paths,
+        }
     }
 }
 
@@ -41,6 +46,10 @@ impl Rootfs for RestoredBlockRootfs {
 
     async fn get_device_ids(&self) -> Result<Vec<String>> {
         Ok(self.device_ids.clone())
+    }
+
+    async fn get_checkpoint_helpers(&self) -> Vec<PathBuf> {
+        self.helper_paths.clone()
     }
 
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()> {

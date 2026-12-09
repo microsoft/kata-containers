@@ -285,9 +285,13 @@ impl ResourceManager {
         self.inner.read().await.adopt_restored_vm(topology).await
     }
 
-    pub async fn adopt_restored_rootfs(&self, device_ids: &[String]) -> Result<Arc<dyn Rootfs>> {
+    pub async fn adopt_restored_rootfs(
+        &self,
+        device_ids: &[String],
+        helper_paths: &[std::path::PathBuf],
+    ) -> Result<Arc<dyn Rootfs>> {
         let inner = self.inner.read().await;
-        inner.adopt_restored_rootfs(device_ids).await
+        inner.adopt_restored_rootfs(device_ids, helper_paths).await
     }
 
     pub async fn adopt_restored_container(

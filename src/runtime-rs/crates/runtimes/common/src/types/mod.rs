@@ -197,6 +197,7 @@ pub struct SandboxCheckpointTask {
     // Resolved by the runtime container manager before tasks are frozen. This
     // is runtime-local metadata and is not part of the Sandbox API.
     pub rootfs_device_ids: Vec<String>,
+    pub rootfs_helper_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +231,7 @@ pub struct RestoredSandboxTask {
     pub checkpoint_key: String,
     pub task_id: String,
     pub rootfs_device_ids: Vec<String>,
+    pub rootfs_helper_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]

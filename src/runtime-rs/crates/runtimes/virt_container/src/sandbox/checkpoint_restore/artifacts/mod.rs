@@ -10,6 +10,7 @@ pub(super) mod rootfs;
 ))]
 pub(super) mod sparse_memory;
 pub(super) mod vm;
+pub(super) mod vmdk;
 mod worker;
 
 pub(super) use copy::{restore_private_artifacts, RestoreArtifact};

@@ -928,6 +928,10 @@ impl Rootfs for ErofsMultiLayerRootfs {
         Ok(self.device_ids.clone())
     }
 
+    async fn get_checkpoint_helpers(&self) -> Vec<PathBuf> {
+        self.cleanup_paths.clone()
+    }
+
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()> {
         // Helper function to safely remove a file if it exists and is within the specified directory.
         let safely_remove_file = |path: &Path, dir: &Path| -> Result<()> {

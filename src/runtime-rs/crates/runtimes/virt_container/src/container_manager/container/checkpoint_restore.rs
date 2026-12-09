@@ -50,7 +50,7 @@ impl Container {
         Ok(true)
     }
 
-    pub async fn checkpoint_rootfs_ids(&self) -> Result<Vec<String>> {
+    pub async fn checkpoint_rootfs(&self) -> Result<(Vec<String>, Vec<std::path::PathBuf>)> {
         let inner = self.inner.read().await;
         if !inner.exec_processes.is_empty() {
             return Err(anyhow!(
@@ -75,6 +75,6 @@ impl Container {
             ));
         }
 
-        Ok(ids)
+        Ok((ids, inner.rootfs[0].get_checkpoint_helpers().await))
     }
 }

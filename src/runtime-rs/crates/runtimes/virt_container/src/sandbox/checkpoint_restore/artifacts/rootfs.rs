@@ -6,7 +6,7 @@ use super::super::{
     manifest::{CheckpointRootfs, CheckpointTask, ImmutableRootfs, WORKLOAD_CHECKPOINT_STORAGE},
     sparse::{decode_sparse_artifact, encode_sparse_artifact, SparseMeta, SPARSE_FORMAT},
 };
-use super::run_artifact_worker;
+use super::{run_artifact_worker, vmdk};
 use anyhow::{Context, Result};
 use common::{error::Error as CommonError, types::SandboxCheckpointTask};
 use hypervisor::{BlockConfigModern, BlockDeviceAio, BlockDeviceModern, BlockSourceFormat};
@@ -28,8 +28,24 @@ struct ImmutableRootfsOption {
     checkpoint_key: String,
     #[serde(default)]
     path: String,
+    #[serde(default)]
     size: u64,
+    #[serde(default)]
     sha256: String,
+    #[serde(default)]
+    layers: Option<Vec<ImmutableLayerOption>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImmutableLayerOption {
+    pub(super) path: String,
+    pub(super) size: u64,
+    pub(super) sha256: String,
+}
+
+fn valid_identity(size: u64, sha256: &str) -> bool {
+    size != 0 && sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl ImmutableRootfsOption {
@@ -45,10 +61,23 @@ impl ImmutableRootfsOption {
         })?;
         let mut result = HashMap::with_capacity(entries.len());
         for entry in entries {
+            let valid = match &entry.layers {
+                None => valid_identity(entry.size, &entry.sha256),
+                Some(layers) => {
+                    let mut paths = std::collections::HashSet::new();
+                    entry.path.is_empty()
+                        && entry.size == 0
+                        && entry.sha256.is_empty()
+                        && !layers.is_empty()
+                        && layers.iter().all(|layer| {
+                            Path::new(&layer.path).is_absolute()
+                                && valid_identity(layer.size, &layer.sha256)
+                                && paths.insert(&layer.path)
+                        })
+                }
+            };
             if entry.checkpoint_key.is_empty()
-                || entry.size == 0
-                || entry.sha256.len() != 64
-                || !entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !valid
                 || result.insert(entry.checkpoint_key.clone(), entry).is_some()
             {
                 return Err(CommonError::InvalidSandboxOperation(
@@ -207,22 +236,7 @@ impl RootfsCheckpoint<'_> {
                         ))
                     })?;
 
-                let source = Path::new(&lower.config.path_on_host);
-                let metadata = fs::symlink_metadata(source)
-                    .context(format!("inspect immutable rootfs {}", source.display()))?;
-                if !source.is_absolute()
-                    || metadata.file_type().is_symlink()
-                    || !metadata.is_file()
-                    || metadata.len() != identity.size
-                    || metadata.permissions().mode() & 0o222 != 0
-                    || !identity.path.is_empty()
-                {
-                    return Err(CommonError::InvalidSandboxOperation(format!(
-                        "task {} immutable rootfs identity is invalid",
-                        task.task_id
-                    ))
-                    .into());
-                }
+                let vmdk = self.checkpoint_lower(&lower.config, &identity, task, position)?;
 
                 Some(ImmutableRootfs {
                     device_id: lower.device_id,
@@ -239,8 +253,10 @@ impl RootfsCheckpoint<'_> {
                     serial_override: lower.config.serial_override,
                     size: identity.size,
                     sha256: identity.sha256.to_lowercase(),
+                    vmdk,
                 })
             }
+
             Some(_) => {
                 return Err(CommonError::SandboxOperationUnsupported(format!(
                     "checkpoint task {} has multiple writable rootfs devices",
@@ -316,6 +332,48 @@ impl RootfsCheckpoint<'_> {
             encoded_size: encoded.encoded_size,
             immutable_lower,
         })
+    }
+
+    fn checkpoint_lower(
+        &self,
+        config: &BlockConfigModern,
+        identity: &ImmutableRootfsOption,
+        task: &SandboxCheckpointTask,
+        position: usize,
+    ) -> Result<Option<super::super::manifest::CheckpointVmdk>> {
+        match (&config.source, &identity.layers) {
+            (BlockSourceFormat::Vmdk(layout), Some(layers)) => vmdk::checkpoint(
+                layout,
+                &task.rootfs_helper_paths,
+                layers,
+                self.checkpoint_root,
+                position,
+            )
+            .map(Some),
+            (BlockSourceFormat::Raw, None) => {
+                let source = Path::new(&config.path_on_host);
+                let metadata = fs::symlink_metadata(source)
+                    .context(format!("inspect immutable rootfs {}", source.display()))?;
+                if !source.is_absolute()
+                    || metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || metadata.len() != identity.size
+                    || metadata.permissions().mode() & 0o222 != 0
+                    || !identity.path.is_empty()
+                {
+                    return Err(CommonError::InvalidSandboxOperation(format!(
+                        "task {} immutable rootfs identity is invalid",
+                        task.task_id
+                    ))
+                    .into());
+                }
+                Ok(None)
+            }
+            _ => Err(CommonError::InvalidSandboxOperation(
+                "immutable rootfs identity does not match its source format".into(),
+            )
+            .into()),
+        }
     }
 }
 
@@ -493,31 +551,15 @@ impl RootfsRestore<'_> {
                     ))
                 })?;
 
-            let source = Path::new(&identity.path);
-            let metadata = fs::symlink_metadata(source)?;
-
-            if !source.is_absolute()
-                || metadata.file_type().is_symlink()
-                || !metadata.is_file()
-                || metadata.permissions().mode() & 0o222 != 0
-                || metadata.len() != lower.size
-                || identity.size != lower.size
-                || identity.sha256.to_lowercase() != lower.sha256
-            {
-                return Err(CommonError::InvalidSandboxOperation(format!(
-                    "rootfs {} immutable lower does not match checkpoint",
-                    artifact.checkpoint_key
-                ))
-                .into());
-            }
+            let (path_on_host, source) = self.restore_lower(lower, &identity, position).await?;
 
             blocks.push(BlockDeviceModern {
                 device_id: lower.device_id.clone(),
                 config: BlockConfigModern {
-                    path_on_host: identity.path,
+                    path_on_host,
                     is_readonly: true,
                     discard_unmap: lower.discard_unmap,
-                    source: BlockSourceFormat::Raw,
+                    source,
                     is_direct: lower.is_direct,
                     index: lower.index,
                     blkdev_aio: BlockDeviceAio::new(&lower.aio),
@@ -535,11 +577,341 @@ impl RootfsRestore<'_> {
         }
         Ok(())
     }
+
+    async fn restore_lower(
+        &self,
+        lower: &ImmutableRootfs,
+        identity: &ImmutableRootfsOption,
+        position: usize,
+    ) -> Result<(String, BlockSourceFormat)> {
+        match (&lower.vmdk, &identity.layers) {
+            (Some(layout), Some(layers)) if lower.size == 0 && lower.sha256.is_empty() => {
+                let layout = layout.clone();
+                let layers = layers.clone();
+                let checkpoint_root = self.checkpoint_root.to_path_buf();
+                let restore_dir = self.restore_dir.to_path_buf();
+                let config = run_artifact_worker(move || {
+                    layout.restore(&layers, &checkpoint_root, &restore_dir, position)
+                })
+                .await?;
+                let path = self
+                    .restore_dir
+                    .join(format!("rootfs-{position}-lower.vmdk"));
+                Ok((
+                    path.to_string_lossy().into_owned(),
+                    BlockSourceFormat::Vmdk(config),
+                ))
+            }
+            (None, None) => {
+                let source = Path::new(&identity.path);
+                let metadata = fs::symlink_metadata(source)?;
+                if !source.is_absolute()
+                    || metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || metadata.permissions().mode() & 0o222 != 0
+                    || metadata.len() != lower.size
+                    || identity.size != lower.size
+                    || identity.sha256.to_lowercase() != lower.sha256
+                {
+                    return Err(CommonError::InvalidSandboxOperation(
+                        "immutable lower does not match checkpoint".into(),
+                    )
+                    .into());
+                }
+                Ok((identity.path.clone(), BlockSourceFormat::Raw))
+            }
+            _ => Err(CommonError::InvalidSandboxOperation(
+                "immutable lower resolution does not match its source format".into(),
+            )
+            .into()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kata_types::{
+        gpt_disk::{generate_gpt_metadata, ErofsLayer},
+        vmdk::VmdkConfig,
+    };
+    use std::convert::TryFrom;
+
+    fn file_identity(path: &Path) -> serde_json::Value {
+        let contents = fs::read(path).unwrap();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &contents);
+        let sha256: String = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        serde_json::json!({"path": path, "size": contents.len(), "sha256": sha256})
+    }
+
+    fn virtual_disk(config: &BlockConfigModern) -> Vec<u8> {
+        let BlockSourceFormat::Vmdk(layout) = &config.source else {
+            panic!("expected a VMDK disk");
+        };
+        let mut disk = Vec::new();
+        for extent in &layout.extents {
+            let contents = fs::read(&extent.path_on_host).unwrap();
+            let start = usize::try_from(extent.file_offset * 512).unwrap();
+            let length = usize::try_from(extent.sectors * 512).unwrap();
+            disk.extend_from_slice(&contents[start..start + length]);
+        }
+        disk
+    }
+
+    fn layered_disk(
+        source: &Path,
+    ) -> (
+        BlockConfigModern,
+        Vec<std::path::PathBuf>,
+        serde_json::Value,
+    ) {
+        fs::create_dir(source).unwrap();
+        let mut layers = Vec::new();
+        for (index, contents) in [vec![0xa5; 4096], vec![0x5a; 8192]].iter().enumerate() {
+            let path = source.join(format!("layer-{index}.erofs"));
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+            layers.push(ErofsLayer {
+                path: path.to_str().unwrap().into(),
+                size_sectors: contents.len() as u64 / 512,
+                snapshot_id: format!("source-snapshot-{index}"),
+            });
+        }
+        let identities = layers
+            .iter()
+            .map(|layer| file_identity(Path::new(&layer.path)))
+            .collect::<Vec<_>>();
+        let (gpt, files) = generate_gpt_metadata("source", "app", layers, source).unwrap();
+        let mut vmdk = VmdkConfig::default();
+        vmdk.push_extent(files.head_path.to_str().unwrap(), files.head_sectors, 0);
+        let mut helpers = vec![files.head_path];
+        let mut end = files.head_sectors;
+        for (index, partition) in gpt.partitions.iter().enumerate() {
+            if partition.start_lba > end {
+                let path = source.join(format!("pad-{index}"));
+                let sectors = partition.start_lba - end;
+                fs::write(&path, vec![0; usize::try_from(sectors * 512).unwrap()]).unwrap();
+                vmdk.push_extent(path.to_str().unwrap(), sectors, 0);
+                helpers.push(path);
+            }
+            // Repeated backing references exercise extent deduplication and offsets.
+            vmdk.push_extent(&partition.layer.path, 1, 0);
+            vmdk.push_extent(&partition.layer.path, partition.layer.size_sectors - 1, 1);
+            end = partition.end_lba + 1;
+        }
+        (
+            BlockConfigModern {
+                path_on_host: source
+                    .join("not-materialized.vmdk")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                source: BlockSourceFormat::Vmdk(vmdk),
+                is_readonly: true,
+                index: 4,
+                driver_option: "blk".into(),
+                virt_path: "/dev/vde".into(),
+                ..Default::default()
+            },
+            helpers,
+            serde_json::json!([{"checkpoint_key": "app", "layers": identities}]),
+        )
+    }
+
+    #[tokio::test]
+    async fn vmdk_rootfs_round_trip_relocates_layers_and_supports_chained_checkpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let (lower, helpers, mut identities) = layered_disk(&source);
+        assert!(!Path::new(&lower.path_on_host).exists());
+        vmdk::validate_source(&lower, hypervisor::HYPERVISOR_QEMU).unwrap();
+        let expected = virtual_disk(&lower);
+        let writable = source.join("upper.raw");
+        fs::write(&writable, vec![0x42; 4096]).unwrap();
+        let mut blocks = vec![
+            BlockDeviceModern {
+                device_id: "upper".into(),
+                config: BlockConfigModern {
+                    path_on_host: writable.to_str().unwrap().into(),
+                    index: 3,
+                    driver_option: "blk".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BlockDeviceModern {
+                device_id: "lower".into(),
+                config: lower,
+                ..Default::default()
+            },
+        ];
+        let mut task = SandboxCheckpointTask {
+            checkpoint_key: "app".into(),
+            task_id: "old-app".into(),
+            rootfs_device_ids: vec!["upper".into(), "lower".into()],
+            rootfs_helper_paths: helpers,
+        };
+        let relocated = directory.path().join("relocated");
+        fs::create_dir(&relocated).unwrap();
+        for generation in 0..2 {
+            let checkpoint = directory.path().join(format!("checkpoint-{generation}"));
+            let restore = directory.path().join(format!("restore-{generation}"));
+            fs::create_dir(&checkpoint).unwrap();
+            fs::create_dir(&restore).unwrap();
+            let options = HashMap::from([(IMMUTABLE_ROOTFS_OPTION.into(), identities.to_string())]);
+            let artifacts = RootfsCheckpoint {
+                checkpoint_root: &checkpoint,
+                tasks: &[task.clone()],
+                options: &options,
+                blocks,
+            }
+            .write()
+            .unwrap();
+            let serialized = serde_json::to_string(&artifacts).unwrap();
+            assert!(!serialized.contains(source.to_str().unwrap()));
+            let artifacts: Vec<CheckpointRootfs> = serde_json::from_str(&serialized).unwrap();
+
+            if generation == 0 {
+                for (index, layer) in identities[0]["layers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let path = relocated.join(format!("new-snapshot-{index}.erofs"));
+                    fs::copy(layer["path"].as_str().unwrap(), &path).unwrap();
+                    layer["path"] = serde_json::json!(path);
+                }
+
+                fs::remove_dir_all(&source).unwrap();
+            } else {
+                // The second checkpoint owns its metadata independently of the first restore.
+                for path in &task.rootfs_helper_paths {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            let options = HashMap::from([(IMMUTABLE_ROOTFS_OPTION.into(), identities.to_string())]);
+            blocks = RootfsRestore {
+                checkpoint_root: &checkpoint,
+                tasks: &[CheckpointTask {
+                    checkpoint_key: "app".into(),
+                    task_id: task.task_id.clone(),
+                }],
+                options: &options,
+                rootfs: &artifacts,
+                restore_dir: &restore,
+                sync_private_copy: true,
+            }
+            .restore()
+            .await
+            .unwrap();
+            assert_eq!(
+                fs::read(&blocks[0].config.path_on_host).unwrap(),
+                vec![0x42; 4096]
+            );
+            assert_eq!(virtual_disk(&blocks[1].config), expected);
+            assert_eq!(blocks[1].device_id, "lower");
+            assert_eq!(blocks[1].config.index, 4);
+            assert_eq!(blocks[1].config.virt_path, "/dev/vde");
+            assert!(blocks[1].config.is_readonly);
+            task.task_id = format!("restored-{generation}");
+            task.rootfs_helper_paths = artifacts[0]
+                .immutable_lower
+                .as_ref()
+                .unwrap()
+                .vmdk
+                .as_ref()
+                .unwrap()
+                .helper_paths(&restore, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_lower_keeps_existing_identity_and_resolution_contract() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = directory.path().join("checkpoint");
+        let restore = directory.path().join("restore");
+        fs::create_dir(&checkpoint).unwrap();
+        fs::create_dir(&restore).unwrap();
+        let upper = directory.path().join("upper");
+        let lower = directory.path().join("lower");
+        fs::write(&upper, vec![0x11; 4096]).unwrap();
+        fs::write(&lower, vec![0x22; 4096]).unwrap();
+        fs::set_permissions(&lower, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut identity = file_identity(&lower);
+        identity["checkpoint_key"] = serde_json::json!("app");
+        identity["path"] = serde_json::json!("");
+        let options = HashMap::from([(
+            IMMUTABLE_ROOTFS_OPTION.into(),
+            serde_json::json!([identity.clone()]).to_string(),
+        )]);
+        let task = SandboxCheckpointTask {
+            checkpoint_key: "app".into(),
+            task_id: "old-app".into(),
+            rootfs_device_ids: vec!["upper".into(), "lower".into()],
+            rootfs_helper_paths: Vec::new(),
+        };
+        let blocks = vec![
+            BlockDeviceModern {
+                device_id: "upper".into(),
+                config: BlockConfigModern {
+                    path_on_host: upper.to_str().unwrap().into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            BlockDeviceModern {
+                device_id: "lower".into(),
+                config: BlockConfigModern {
+                    path_on_host: lower.to_str().unwrap().into(),
+                    is_readonly: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let artifacts = RootfsCheckpoint {
+            checkpoint_root: &checkpoint,
+            tasks: &[task],
+            options: &options,
+            blocks,
+        }
+        .write()
+        .unwrap();
+        let mut legacy = serde_json::to_value(&artifacts).unwrap();
+        legacy[0]["immutable_lower"]
+            .as_object_mut()
+            .unwrap()
+            .remove("vmdk");
+        let artifacts: Vec<CheckpointRootfs> = serde_json::from_value(legacy).unwrap();
+        let resolved = directory.path().join("resolved-lower");
+        fs::rename(&lower, &resolved).unwrap();
+        identity["path"] = serde_json::json!(resolved);
+        let options = HashMap::from([(
+            IMMUTABLE_ROOTFS_OPTION.into(),
+            serde_json::json!([identity]).to_string(),
+        )]);
+        let blocks = RootfsRestore {
+            checkpoint_root: &checkpoint,
+            tasks: &[CheckpointTask {
+                checkpoint_key: "app".into(),
+                task_id: "old-app".into(),
+            }],
+            options: &options,
+            rootfs: &artifacts,
+            restore_dir: &restore,
+            sync_private_copy: true,
+        }
+        .restore()
+        .await
+        .unwrap();
+        assert_eq!(blocks[1].config.source, BlockSourceFormat::Raw);
+        assert_eq!(Path::new(&blocks[1].config.path_on_host), resolved);
+    }
 
     #[tokio::test]
     async fn rootfs_round_trip_uses_only_artifact_inputs() {
@@ -556,6 +928,7 @@ mod tests {
             checkpoint_key: "app".into(),
             task_id: "old-app".into(),
             rootfs_device_ids: vec!["rootfs-device".into()],
+            rootfs_helper_paths: Vec::new(),
         }];
         let block = BlockDeviceModern {
             device_id: "rootfs-device".into(),
@@ -641,6 +1014,35 @@ mod tests {
             r#"[{"checkpoint_key":"app","size":4096,"sha256":"bad"}]"#.to_string(),
         );
         assert!(ImmutableRootfsOption::from_options(&options).is_err());
+    }
+
+    #[test]
+    fn vmdk_identity_inventory_rejects_mixed_duplicate_and_invalid_layers() {
+        let identity = serde_json::json!({"checkpoint_key": "app", "layers": [
+            {"path": "/layers/first", "size": 4096, "sha256": "a".repeat(64)}
+        ]});
+        for case in 0..5 {
+            let mut value = identity.clone();
+            match case {
+                0 => value["sha256"] = serde_json::json!("b".repeat(64)),
+                1 => value["layers"][0]["path"] = serde_json::json!("relative"),
+                2 => value["layers"][0]["size"] = serde_json::json!(0),
+                3 => value["layers"] = serde_json::json!([]),
+                _ => value["layers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(identity["layers"][0].clone()),
+            }
+            let options = HashMap::from([(
+                IMMUTABLE_ROOTFS_OPTION.into(),
+                serde_json::json!([value]).to_string(),
+            )]);
+            assert!(
+                ImmutableRootfsOption::from_options(&options).is_err(),
+                "case {}",
+                case
+            );
+        }
     }
 
     #[test]

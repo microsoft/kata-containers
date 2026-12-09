@@ -213,6 +213,7 @@ impl TryFrom<sandbox_api::CheckpointRequest> for SandboxRequest {
                         checkpoint_key: c.name,
                         task_id: c.id,
                         rootfs_device_ids: Vec::new(),
+                        rootfs_helper_paths: Vec::new(),
                     })
                     .collect(),
                 options: from.options,

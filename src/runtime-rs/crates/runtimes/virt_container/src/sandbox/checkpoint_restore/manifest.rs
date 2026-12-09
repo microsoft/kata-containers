@@ -15,7 +15,8 @@ use crate::sandbox::checkpoint_restore::artifacts::vm::VmCheckpointArtifact;
 
 use super::checkpoint_files;
 
-pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 3;
+pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 4;
+pub(super) const LEGACY_CHECKPOINT_FORMAT_VERSION: u32 = 3;
 pub(super) const WORKLOAD_CHECKPOINT_MANIFEST: &str = "manifest.json";
 pub(super) const WORKLOAD_CHECKPOINT_STATE: &str = "vm";
 pub(super) const WORKLOAD_CHECKPOINT_STORAGE: &str = "storage";
@@ -66,8 +67,42 @@ pub(super) struct ImmutableRootfs {
     pub(super) logical_sector_size: u32,
     pub(super) physical_sector_size: u32,
     pub(super) serial_override: String,
+    #[serde(default)]
     pub(super) size: u64,
+    #[serde(default)]
     pub(super) sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) vmdk: Option<CheckpointVmdk>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointVmdk {
+    pub(super) backings: Vec<VmdkBacking>,
+    pub(super) extents: Vec<CheckpointVmdkExtent>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum VmdkBacking {
+    Layer {
+        layer: usize,
+        size: u64,
+        sha256: String,
+    },
+    Artifact {
+        file: String,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointVmdkExtent {
+    pub(super) backing: usize,
+    pub(super) sectors: u64,
+    /// Offset in 512-byte sectors within the backing file.
+    pub(super) file_offset: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -87,6 +122,32 @@ pub(super) struct CheckpointManifest {
 }
 
 impl CheckpointManifest {
+    pub(super) fn validate_format(&self) -> Result<()> {
+        let has_vmdk = self.rootfs.iter().any(|rootfs| {
+            rootfs
+                .immutable_lower
+                .as_ref()
+                .is_some_and(|lower| lower.vmdk.is_some())
+        });
+        if !matches!(
+            self.format_version,
+            WORKLOAD_CHECKPOINT_FORMAT_VERSION | LEGACY_CHECKPOINT_FORMAT_VERSION
+        ) || (has_vmdk && self.format_version == LEGACY_CHECKPOINT_FORMAT_VERSION)
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "unsupported workload checkpoint format".into(),
+            )
+            .into());
+        }
+        if has_vmdk && self.hypervisor != hypervisor::HYPERVISOR_QEMU {
+            return Err(CommonError::SandboxOperationUnsupported(
+                "VMDK checkpoint/restore is currently supported only by QEMU".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn load(checkpoint_path: &str) -> Result<Self> {
         let (state_path, manifest_path) = checkpoint_files(checkpoint_path)?;
         let state_metadata = fs::symlink_metadata(&state_path)?;
@@ -199,6 +260,31 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains(&format!("missing field `{field}`")));
+        }
+    }
+
+    #[test]
+    fn vmdk_manifest_requires_new_format_and_qemu_but_raw_legacy_still_works() {
+        let mut checkpoint = manifest(1, 128);
+        checkpoint.format_version = LEGACY_CHECKPOINT_FORMAT_VERSION;
+        checkpoint.rootfs.push(CheckpointRootfs {
+            immutable_lower: Some(ImmutableRootfs::default()),
+            ..Default::default()
+        });
+        checkpoint.validate_format().unwrap();
+        checkpoint.rootfs[0].immutable_lower.as_mut().unwrap().vmdk = Some(CheckpointVmdk {
+            backings: Vec::new(),
+            extents: Vec::new(),
+        });
+        assert!(checkpoint.validate_format().is_err());
+        checkpoint.format_version = WORKLOAD_CHECKPOINT_FORMAT_VERSION;
+        checkpoint.validate_format().unwrap();
+        for hypervisor in [
+            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        ] {
+            checkpoint.hypervisor = hypervisor.into();
+            assert!(checkpoint.validate_format().is_err());
         }
     }
 }
