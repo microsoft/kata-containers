@@ -11,7 +11,11 @@ The agent's [guest device hardening](../design/architecture/README.md#guest-devi
 also applies to privileged containers. Privileged mode does not bypass the
 capability allowlist, mandatory `nodev` and read-only sysfs mounts, or the
 restrictions on raw block devices and device-DAX. Workloads requiring those
-permissions are currently unsupported; there is no compatibility opt-out.
+permissions need an explicit
+[guest hardening exemption](how-to-set-sandbox-config-kata.md#guest-hardening-exemptions).
+The exemption is independent of `securityContext.privileged`: it restores
+legacy handling of the capabilities, mounts and devices requested by the
+container, without granting additional permissions.
 
 ## Enabling privileged containers without host devices
 
@@ -24,8 +28,9 @@ By default, a privileged container attempts to expose all devices from the host.
 Containers as the container is running a different kernel than the host.
 
 Instead, the following sections document how to disable this behavior in different container runtimes.
-This host-device setting is separate from guest device hardening: the agent also
-prevents containers from mounting guest devices by removing `SYS_ADMIN`.
+This host-device setting is separate from guest device hardening: for containers
+without an exemption, the agent also prevents mounting guest devices by removing
+`SYS_ADMIN`.
 
 ## Containerd
 

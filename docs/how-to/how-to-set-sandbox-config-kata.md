@@ -148,6 +148,66 @@ The `cpu_model` annotation is not in the default `enable_annotations` list and h
 |-------| ----- | ----- |
 | `io.katacontainers.container.resource.swappiness"` | `uint64` | specify the `Resources.Memory.Swappiness` |
 | `io.katacontainers.container.resource.swap_in_bytes"` | `uint64` | specify the `Resources.Memory.Swap` |
+| `io.katacontainers.container.guest_hardening_exemptions` | JSON array of strings | Restore legacy guest capability, mount and device handling for the named containers |
+
+### Guest hardening exemptions
+
+Use the Pod annotation
+`io.katacontainers.container.guest_hardening_exemptions` to restore legacy
+guest-device behavior for selected containers. This is a guest-agent feature
+shared by both runtimes, not a hypervisor configuration override.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: block-volume-example
+  annotations:
+    io.katacontainers.container.guest_hardening_exemptions: '["my-container"]'
+spec:
+  runtimeClassName: kata
+  containers:
+    - name: my-container
+      image: ubuntu:24.04
+      command: ["sleep", "infinity"]
+      securityContext:
+        capabilities:
+          add: ["SYS_ADMIN"]
+```
+
+The value must be a JSON array of literal Kubernetes container names. Names
+must be 1 to 63 lowercase letters, digits or hyphens, beginning and ending with
+a letter or digit. Malformed JSON, non-string entries, empty names and wildcards
+cause container creation to fail. An absent annotation or an empty array
+exempts nothing.
+
+Names are matched exactly against the containerd or CRI-O container-name OCI
+annotation. Other containers, containers without a name annotation, and the Pod
+sandbox remain hardened. Configure the container engine to forward the Pod
+annotation and container identity to the agent; for containerd, see the
+[annotation forwarding configuration](#containerd-configuration).
+
+For exempt containers, the agent does not apply its capability allowlist,
+additional private mount namespace requirement, recursive `nodev`, forced
+read-only sysfs, private `/dev` requirement, or raw block/device-DAX rejection.
+The exemption does not add capabilities or devices, remove existing mount
+flags, or bypass other OCI validation. Exec processes use the same exemption
+decision as their container. `securityContext.privileged` is not consulted or
+changed.
+
+Pmem storage still requires an effectively read-only mount, including
+sandbox storage and shared-storage reuse. The exemption does not change
+sandbox-wide storage protections.
+
+!!! warning "Authorize exemptions as security-sensitive requests"
+    Anyone allowed to set this annotation can opt out of guest hardening
+    without setting Kubernetes privileged mode. Use admission controls to
+    restrict its use. An exempt container can weaken isolation for other
+    containers sharing the same guest VM.
+
+    When using generated guest policy, regenerate it from the annotated
+    workload. The exemption annotation must exactly match the authorized value;
+    a general runtime-annotation pattern does not authorize an exemption.
 
 ## containerd Configuration
 

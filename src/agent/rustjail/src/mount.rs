@@ -30,8 +30,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind};
 
 use crate::container::DEFAULT_DEVICES;
-use crate::selinux;
 use crate::sync::write_count;
+use crate::{guest_hardening, selinux};
 use std::string::ToString;
 
 use crate::cgroups_rs as cgroups;
@@ -284,12 +284,15 @@ pub fn init_rootfs(
     lazy_static::initialize(&PROPAGATION);
     lazy_static::initialize(&LINUXDEVICETYPE);
 
+    let exempt = guest_hardening::is_exempt(spec)?;
     let linux = &spec
         .linux()
         .as_ref()
         .ok_or_else(|| anyhow!("Could not get linux configuration from spec"))?;
-    for dev in linux.devices().as_deref().unwrap_or_default() {
-        validate_container_device(dev, Path::new("/sys"))?;
+    if !exempt {
+        for dev in linux.devices().as_deref().unwrap_or_default() {
+            validate_container_device(dev, Path::new("/sys"))?;
+        }
     }
 
     let mut flags = MsFlags::MS_REC;
@@ -332,8 +335,11 @@ pub fn init_rootfs(
         MsFlags::MS_BIND | MsFlags::MS_REC,
         None::<&str>,
     )?;
-    harden_mount_tree(Path::new(rootfs), false)?;
+    if !exempt {
+        harden_mount_tree(Path::new(rootfs), false)?;
+    }
 
+    let mut bind_mount_dev = false;
     let default_mnts = vec![];
     for m in spec.mounts().as_ref().unwrap_or(&default_mnts) {
         let (mut flags, pgflags, data) = parse_mount(m);
@@ -356,13 +362,16 @@ pub fn init_rootfs(
 
         let default_typ = String::new();
         let mount_typ = m.typ().as_ref().unwrap_or(&default_typ);
-        if mount_dest == "/dev" && mount_typ != "tmpfs" {
+        if !exempt && mount_dest == "/dev" && mount_typ != "tmpfs" {
             return Err(anyhow!("container /dev must be a private tmpfs"));
         }
         if mount_typ == "cgroup" {
             mount_cgroups(cfd_log, m, rootfs, flags, &data, cpath, mounts)?;
         } else {
             if mount_dest.clone().as_str() == "/dev" {
+                if mount_typ == "bind" {
+                    bind_mount_dev = true;
+                }
                 flags &= !MsFlags::MS_RDONLY;
             }
 
@@ -406,7 +415,7 @@ pub fn init_rootfs(
         }
         let private_devices = (mount_dest == "/dev" && mount_typ == "tmpfs")
             || (mount_dest == "/dev/pts" && mount_typ == "devpts");
-        if !private_devices {
+        if !exempt && !private_devices {
             let readonly = mount_typ == "sysfs"
                 || (mount_typ == "bind"
                     && statfs(
@@ -425,9 +434,11 @@ pub fn init_rootfs(
 
     let default_devs = Vec::new();
     let linux_devices = linux.devices().as_ref().unwrap_or(&default_devs);
-    default_symlinks()?;
-    create_devices(linux_devices, bind_device)?;
-    ensure_ptmx()?;
+    if !bind_mount_dev {
+        default_symlinks()?;
+        create_devices(linux_devices, bind_device)?;
+        ensure_ptmx()?;
+    }
 
     unistd::chdir(&olddir)?;
 
@@ -1306,6 +1317,7 @@ fn check_paths(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kata_types::annotations::{cri_containerd, KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS};
     use std::fs::create_dir;
     use std::fs::create_dir_all;
     use std::fs::remove_dir_all;
@@ -1568,27 +1580,104 @@ mod tests {
                 m.set_options(Some(vec!["rw".into(), "dev".into()]));
             }
         }
-        HARDENED_MOUNTS.with(|calls| calls.borrow_mut().clear());
+        let expected = vec![
+            (root.path().to_path_buf(), false),
+            (root.path().join("tmp"), false),
+            (root.path().join("volume"), false),
+            (root.path().join("sys"), true),
+        ];
+        for (name, exempt) in [("sidecar", false), ("my-container", true)] {
+            spec.set_annotations(Some(HashMap::from([
+                (
+                    KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS.into(),
+                    r#"["my-container"]"#.into(),
+                ),
+                (cri_containerd::CONTAINER_NAME_LABEL_KEY.into(), name.into()),
+            ])));
+            HARDENED_MOUNTS.with(|calls| calls.borrow_mut().clear());
+            init_rootfs(
+                std::io::stdout().as_raw_fd(),
+                &spec,
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+            )
+            .unwrap();
+            let calls = HARDENED_MOUNTS.with(|calls| calls.take());
+            assert_eq!(calls, if exempt { vec![] } else { expected.clone() });
+            remove_dir_all(root.path().join("dev")).unwrap();
+            create_dir(root.path().join("dev")).unwrap();
+        }
+    }
 
-        init_rootfs(
-            std::io::stdout().as_raw_fd(),
-            &spec,
-            &HashMap::new(),
-            &HashMap::new(),
-            true,
-        )
-        .unwrap();
+    #[test]
+    #[serial(chdir)]
+    fn guest_hardening_exemption_allows_requested_devices_and_bind_mounted_dev() {
+        let root = tempdir().unwrap();
+        create_dir(root.path().join("dev")).unwrap();
+        let mut spec = oci::Spec::default();
+        spec.set_root(Some(
+            oci::RootBuilder::default()
+                .path(root.path())
+                .build()
+                .unwrap(),
+        ));
+        let mut linux = oci::Linux::default();
+        linux.set_devices(Some(vec![
+            oci::LinuxDeviceBuilder::default()
+                .path("/dev/xda")
+                .typ(oci::LinuxDeviceType::B)
+                .major(259)
+                .minor(1)
+                .build()
+                .unwrap(),
+            oci::LinuxDeviceBuilder::default()
+                .path("/dev/dax-alias")
+                .typ(oci::LinuxDeviceType::C)
+                .major(259)
+                .minor(2)
+                .build()
+                .unwrap(),
+        ]));
+        spec.set_linux(Some(linux));
+        spec.set_annotations(Some(HashMap::from([
+            (
+                KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS.into(),
+                r#"["my-container"]"#.into(),
+            ),
+            (
+                cri_containerd::CONTAINER_NAME_LABEL_KEY.into(),
+                "my-container".into(),
+            ),
+        ])));
+        let run = |spec: &Spec| {
+            init_rootfs(
+                std::io::stdout().as_raw_fd(),
+                spec,
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+            )
+        };
+        run(&spec).unwrap();
+        assert!(root.path().join("dev/xda").exists());
+        assert!(root.path().join("dev/dax-alias").exists());
 
-        let calls = HARDENED_MOUNTS.with(|calls| calls.take());
-        assert_eq!(
-            calls,
-            vec![
-                (root.path().to_path_buf(), false),
-                (root.path().join("tmp"), false),
-                (root.path().join("volume"), false),
-                (root.path().join("sys"), true),
-            ]
+        // Existing /dev entries must not be recreated for a guest /dev bind mount.
+        spec.set_mounts(Some(vec![oci::MountBuilder::default()
+            .destination("/dev")
+            .typ("bind")
+            .source("/dev")
+            .options(vec!["rbind".into()])
+            .build()
+            .unwrap()]));
+        run(&spec).unwrap();
+
+        spec.annotations_mut().as_mut().unwrap().insert(
+            cri_containerd::CONTAINER_NAME_LABEL_KEY.into(),
+            "sidecar".into(),
         );
+        assert!(run(&spec).unwrap_err().to_string().contains("raw block"));
     }
 
     #[test]

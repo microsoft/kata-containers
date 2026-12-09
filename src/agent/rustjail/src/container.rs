@@ -36,7 +36,7 @@ use crate::process::ProcessOperations;
 use crate::seccomp;
 use crate::selinux;
 use crate::specconv::CreateOpts;
-use crate::{mount, validator};
+use crate::{guest_hardening, mount, validator};
 
 use protocols::agent::StatsContainerResponse;
 
@@ -264,6 +264,7 @@ pub struct LinuxContainer {
     pub status: ContainerStatus,
     pub created: SystemTime,
     pub logger: Logger,
+    guest_hardening_exempt: bool,
     // The map only owns the files; later execs use the corresponding agent proc-fd
     // paths stored in the OCI spec. Keeping the files open makes those paths continue
     // to resolve to the original namespaces.
@@ -470,7 +471,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
         }
     }
 
-    if init && !to_new.contains(CloneFlags::CLONE_NEWNS) {
+    if init && !guest_hardening::is_exempt(&spec)? && !to_new.contains(CloneFlags::CLONE_NEWNS) {
         return Err(anyhow!("containers must use a private mount namespace"));
     }
 
@@ -1020,20 +1021,7 @@ impl BaseContainer for LinuxContainer {
         }
         let linux = spec.linux().as_ref().unwrap();
 
-        if p.oci.capabilities().is_none() {
-            // No capabilities, inherit from container process
-            let process = spec
-                .process()
-                .as_ref()
-                .ok_or_else(|| anyhow!("no process config"))?;
-            p.oci.set_capabilities(Some(
-                process
-                    .capabilities()
-                    .clone()
-                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
-            ));
-        }
-        capabilities::harden_process(&mut p.oci);
+        self.prepare_process(&mut p.oci)?;
 
         let (pfd_log, cfd_log) = unistd::pipe().context("failed to create pipe")?;
 
@@ -1741,6 +1729,26 @@ fn setid(uid: Uid, gid: Gid) -> Result<()> {
 }
 
 impl LinuxContainer {
+    fn prepare_process(&self, process: &mut oci::Process) -> Result<()> {
+        if process.capabilities().is_none() {
+            let init = self
+                .config
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.process().as_ref())
+                .ok_or_else(|| anyhow!("no process config"))?;
+            process.set_capabilities(Some(
+                init.capabilities()
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing process capabilities"))?,
+            ));
+        }
+        if !self.guest_hardening_exempt {
+            capabilities::harden_process(process);
+        }
+        Ok(())
+    }
+
     pub fn new<T: Into<String> + Display + Clone>(
         id: T,
         base: T,
@@ -1752,7 +1760,15 @@ impl LinuxContainer {
         let id = id.into();
         let root = format!("{}/{}", base.as_str(), id.as_str());
 
-        if let Some(process) = config
+        let guest_hardening_exempt = config
+            .spec
+            .as_ref()
+            .map(guest_hardening::is_exempt)
+            .transpose()?
+            .unwrap_or(false);
+        if guest_hardening_exempt {
+            warn!(logger, "guest hardening exemption enabled"; "cid" => &id);
+        } else if let Some(process) = config
             .spec
             .as_mut()
             .and_then(|spec| spec.process_mut().as_mut())
@@ -1825,6 +1841,7 @@ impl LinuxContainer {
                 .unwrap()
                 .as_secs(),
             logger: logger.new(o!("module" => "rustjail", "subsystem" => "container", "cid" => id)),
+            guest_hardening_exempt,
             pinned_namespace_fds: HashMap::new(),
         })
     }
@@ -2104,6 +2121,117 @@ mod tests {
     ) -> Result<U, anyhow::Error> {
         let (container, _dir) = new_linux_container();
         container.and_then(op)
+    }
+
+    #[test]
+    fn guest_hardening_exemption_preserves_requested_init_and_exec_capabilities() {
+        use kata_types::annotations::{
+            cri_containerd, KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS,
+        };
+        use std::collections::HashSet;
+
+        let requested_set = HashSet::from([
+            oci::Capability::Chown,
+            oci::Capability::Mknod,
+            oci::Capability::SysAdmin,
+        ]);
+        let mut requested = oci::LinuxCapabilities::default();
+        requested.set_bounding(Some(requested_set.clone()));
+        requested.set_effective(Some(requested_set.clone()));
+        requested.set_permitted(Some(requested_set.clone()));
+        requested.set_inheritable(Some(requested_set.clone()));
+        requested.set_ambient(Some(requested_set));
+
+        for (name, exempt) in [("my-container", true), ("sidecar", false)] {
+            let dir = tempdir().unwrap();
+            let mut opts = create_dummy_opts();
+            let spec = opts.spec.as_mut().unwrap();
+            let mut init = oci::Process::default();
+            init.set_capabilities(Some(requested.clone()));
+            spec.set_process(Some(init));
+            spec.set_annotations(Some(HashMap::from([
+                (
+                    KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS.into(),
+                    r#"["my-container"]"#.into(),
+                ),
+                (cri_containerd::CONTAINER_NAME_LABEL_KEY.into(), name.into()),
+            ])));
+            let container =
+                LinuxContainer::new(name, dir.path().to_str().unwrap(), None, opts, &sl()).unwrap();
+            let init_caps = container
+                .config
+                .spec
+                .as_ref()
+                .unwrap()
+                .process()
+                .as_ref()
+                .unwrap()
+                .capabilities()
+                .clone();
+            let expected = if exempt {
+                HashSet::from([
+                    oci::Capability::Chown,
+                    oci::Capability::Mknod,
+                    oci::Capability::SysAdmin,
+                ])
+            } else {
+                HashSet::from([oci::Capability::Chown])
+            };
+            for caps in [None, Some(requested.clone())] {
+                let mut exec = oci::Process::default();
+                exec.set_capabilities(caps);
+                container.prepare_process(&mut exec).unwrap();
+                assert_eq!(exec.capabilities(), &init_caps);
+                let caps = exec.capabilities().as_ref().unwrap();
+                for set in [
+                    caps.bounding(),
+                    caps.effective(),
+                    caps.permitted(),
+                    caps.inheritable(),
+                    caps.ambient(),
+                ] {
+                    assert_eq!(set.as_ref().unwrap(), &expected);
+                }
+            }
+
+            let mut empty = requested.clone();
+            empty.set_bounding(None);
+            empty.set_effective(None);
+            empty.set_permitted(None);
+            empty.set_inheritable(None);
+            empty.set_ambient(None);
+            let mut exec = oci::Process::default();
+            exec.set_capabilities(Some(empty.clone()));
+            container.prepare_process(&mut exec).unwrap();
+            assert_eq!(exec.capabilities().as_ref(), Some(&empty));
+        }
+    }
+
+    #[test]
+    fn invalid_guest_hardening_annotation_fails_before_creating_container_directory() {
+        use kata_types::annotations::KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS;
+
+        let dir = tempdir().unwrap();
+        let mut opts = create_dummy_opts();
+        opts.spec
+            .as_mut()
+            .unwrap()
+            .set_annotations(Some(HashMap::from([(
+                KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS.into(),
+                "true".into(),
+            )])));
+        let error = LinuxContainer::new(
+            "my-container",
+            dir.path().to_str().unwrap(),
+            None,
+            opts,
+            &sl(),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(KATA_ANNO_CONTAINER_GUEST_HARDENING_EXEMPTIONS));
+        assert!(!dir.path().join("my-container").exists());
     }
 
     #[test]

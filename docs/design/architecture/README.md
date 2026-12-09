@@ -288,8 +288,8 @@ for each VM created.
 
 ### Guest device hardening
 
-The agent restricts every container init and exec process, including privileged
-containers, to these capabilities:
+By default, the agent restricts every container init and exec process, including
+privileged containers, to these capabilities:
 `AUDIT_WRITE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`,
 `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`, and `SYS_CHROOT`.
 Other requested capabilities are removed from all five capability sets and
@@ -313,9 +313,20 @@ these checks.
 
 !!! warning "Compatibility and security boundaries"
     Workloads requiring additional capabilities, writable sysfs, raw block
-    devices, or a shared guest `/dev` will no longer work, even when privileged.
-    There is currently no compatibility opt-out. Both runtimes use these
-    guest-side protections.
+    devices, or a shared guest `/dev` require an explicit
+    [guest hardening exemption](../../how-to/how-to-set-sandbox-config-kata.md#guest-hardening-exemptions),
+    even when privileged. Both runtimes use these guest-side protections.
+
+    An exemption restores legacy capability, mount and device handling only for
+    the named containers and their exec processes. It does not grant capabilities
+    or devices absent from the OCI configuration, and does not change Kubernetes
+    privileged mode. Pmem storage must still be mounted read-only, including
+    sandbox storage and shared-storage reuse.
+
+    Anyone authorized to set the exemption annotation can opt out of these
+    protections. Admission controls must restrict its use. Generated guest
+    policies require the exact authorized annotation value. An exempt container
+    can weaken isolation for other containers sharing the guest VM.
 
     These checks trust the guest kernel, the agent, and guest hooks. They do
     not revoke device descriptors or writable mappings supplied by a trusted
