@@ -151,6 +151,8 @@ sendfd
 RunD
 udevd
 Reflink
+ramfs
+reflinks
 UNBINDABLE
 RAII
 Virt

@@ -117,6 +117,12 @@ intent, so they need to be translated when porting a configuration file.
 | `[runtime] enable_debug` (`bool`) | `[runtime] enable_debug` (`bool`) + `log_level` (string) | Both runtimes support `enable_debug`. `runtime-rs` additionally accepts a string `log_level` for finer-grained runtime logging. |
 | `[agent.kata] enable_debug` (`bool`) | `[agent.kata] enable_debug` (`bool`) + `log_level` (string) | Both runtimes support `enable_debug`. `runtime-rs` additionally accepts a string `log_level` for finer-grained agent logging. |
 
+For Cloud Hypervisor, `runtime-rs` supports `block_device_driver = "virtio-pmem"`
+for read-only EROFS container layers with DAX, while retaining virtio-blk for
+the VM rootfs and writable EROFS upper layers. This mode uses separate raw
+layer images rather than GPT/VMDK and rejects EROFS dm-verity metadata.
+See [EROFS PMEM configuration](how-to/how-to-use-erofs-snapshotter-with-kata.md#cloud-hypervisor-with-pmem-and-dax).
+
 ## Options that are `runtime-rs` specific
 
 These options are parsed by `runtime-rs` but have **no equivalent

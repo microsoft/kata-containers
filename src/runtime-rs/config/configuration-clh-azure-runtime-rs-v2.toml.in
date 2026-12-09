@@ -23,7 +23,7 @@ rootfs_type = @DEFROOTFSTYPE@
 # Block storage driver to be used for the VM rootfs is backed
 # by a block device.
 #
-# virtio-pmem is not supported with Cloud Hypervisor.
+# The VM rootfs uses virtio-blk independently of the container storage driver.
 vm_rootfs_driver = "@VMROOTFSDRIVER_CLH@"
 
 # Path to the firmware.
@@ -195,6 +195,9 @@ reclaim_guest_freed_memory = false
 # Block device driver to be used by the hypervisor when a container's storage
 # is backed by a block device or a file. This driver facilitates attaching the
 # storage directly to the guest VM.
+# Use "virtio-pmem" for raw, read-only EROFS layers mounted with DAX.
+# The EROFS writable upper layer still uses virtio-blk-pci.
+# EROFS dm-verity and workload snapshots are not supported with virtio-pmem.
 block_device_driver = "virtio-blk-pci"
 
 # Specifies cache-related options for block devices.

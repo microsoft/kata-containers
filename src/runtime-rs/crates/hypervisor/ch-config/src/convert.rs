@@ -134,7 +134,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         //
         // - An initrd/initramfs is specified in PayloadConfig.
         // - An image is specified in DiskConfig.
-        //   Note: pmem is not used as it's not properly supported by Cloud Hypervisor.
+        //   The VM rootfs remains virtio-blk, independently of container PMEM devices.
         //   - If TDX is enabled, the firmware (`td-shim` [1]) must be
         //     specified in PayloadConfig.
         //
@@ -209,6 +209,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
             net,
             devices: host_devices,
             disks,
+            pmem: n.boot_pmem,
             vsock: Some(vsock),
             rng,
             rtc: Some(RtcConfig::default()),

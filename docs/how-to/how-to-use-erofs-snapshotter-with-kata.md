@@ -39,6 +39,74 @@ This section provides a quick overview of the steps to get started with EROFS sn
 > EROFS preparation path for the target node and workload. Large images can
 > otherwise exceed kubelet's CRI request deadline before the sandbox starts.
 
+## Cloud Hypervisor with PMEM and DAX
+
+With `runtime-rs` and Cloud Hypervisor, select PMEM for the EROFS lower layers:
+
+```toml
+[hypervisor.clh]
+block_device_driver = "virtio-pmem"
+```
+
+Each independent EROFS layer is attached as a raw PMEM device and mounted
+read-only with `dax=always`. No GPT or VMDK wrapper is generated. In fsmerge
+mode, the metadata image and each additional `device=` image are attached
+separately. The writable ext4 upper layer still uses `virtio-blk-pci`; an
+implicit `/run`-backed upper also remains supported. The VM boot rootfs driver
+is unchanged.
+
+Cloud Hypervisor requires PMEM image sizes to be multiples of 2 MiB.
+Already-aligned layers are used directly. Otherwise, the runtime creates a
+padded raw copy under `/var/lib/kata-containers/pmem/<sandbox-id>/<container-id>/`,
+using a reflink when the source and destination filesystems support it and a
+regular copy otherwise. These temporary copies are removed after device teardown.
+Containerd's original layer files are not modified. Allow enough host disk space
+for copies when reflinks are unavailable.
+
+!!! warning "Use disk-backed storage for PMEM copies"
+    The PMEM copy directory must be writable by the shim and reside on disk-backed
+    storage. The runtime rejects tmpfs and ramfs backing filesystems, including
+    for already-aligned source images. Do not put large PMEM copies under `/run`:
+    on typical nodes it is tmpfs, and the copies consume the pod's host memory
+    budget. This can OOM-kill the hypervisor even before the workload starts.
+    For rootless operation, pre-create the PMEM copy directory with write access
+    for the shim user.
+
+The guest kernel needs `CONFIG_VIRTIO_PMEM`, `CONFIG_LIBNVDIMM`,
+`CONFIG_BLK_DEV_PMEM`, `CONFIG_FS_DAX`, and `CONFIG_EROFS_FS`. Use uncompressed
+EROFS images with filesystem blocks matching the guest page size. Compressed
+or inline file data is not eligible for DAX.
+
+!!! warning "Integrity verification"
+    This mode does not support EROFS dm-verity. If a layer includes dm-verity
+    metadata, container creation fails rather than bypassing verification.
+    Keep `block_device_driver = "virtio-blk-pci"` for dm-verity workloads.
+    A padded copy also does not retain the original file's host fs-verity
+    protection.
+
+!!! warning "Workload snapshots"
+    Snapshot packaging and restoration of PMEM EROFS layers are not supported
+    by this port. Snapshot creation fails explicitly for PMEM-backed containers.
+    Keep `block_device_driver = "virtio-blk-pci"` for workload snapshots until
+    PMEM-aware snapshot support is added.
+
+To check attachment and mount options from the guest debug console:
+
+```bash
+lsblk
+findmnt -t erofs -o SOURCE,TARGET,OPTIONS
+```
+
+Expect EROFS lower mounts backed by `/dev/pmemN` with `dax=always`,
+rather than partitions of a virtio-blk disk.
+
+!!! note "DAX bypasses the guest data page cache"
+    DAX is useful for comparing memory consumption against virtio-blk:
+    eligible file data is accessed directly from the mapped backing image,
+    not populated into the guest data page cache. Metadata and ineligible
+    files can still use guest memory. To populate a large guest page cache,
+    retain the virtio-blk configuration instead.
+
 ## Installation Guide
 
 This section provides detailed step-by-step instructions for installing and configuring EROFS snapshotter with Kata Containers.
