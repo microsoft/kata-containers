@@ -61,6 +61,7 @@ VPMU
 CUDA
 DCGM
 DGX
+IMEX
 Gramine
 Mellanox
 MOFED

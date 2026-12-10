@@ -70,6 +70,7 @@ shims:
   qemu-nvidia-gpu:
     nvrc:
       enableDCGM: true
+      enableIMEX: false
 ```
 
 `enableDCGM` runs `nv-hostengine` and `dcgm-exporter` inside the guest. The
@@ -90,9 +91,33 @@ observe.
     NVIDIA GPU guest images — with composable images it arrives in the GPU
     extension — so a shim using a guest image without it will not serve metrics.
 
-Under the hood kata-deploy appends `nvrc.dcgm=on` to the shim's kernel command
-line, in the same `config.d/30-kernel-params.toml` drop-in that carries the proxy
-and debug settings.
+`enableIMEX` runs `nvidia-imex` inside the guest. It is only for NVIDIA-built
+NVLink domains (GBxxx and NVxxx systems), where CUDA fabric memory needs an IMEX
+channel; leave it off on other GPUs. NVRC
+creates the IMEX channel and an `nvidia.com/imex-channel` CDI spec in the guest.
+A container requests the channel through its `VISIBLE_CDI_DEVICES` environment
+variable, which kata-agent only honors when the shim sets
+`[agent.kata] visible_cdi_devices = true`, for example in its `dropIn`:
+
+```yaml title="values.yaml"
+shims:
+  qemu-nvidia-gpu-runtime-rs:
+    nvrc:
+      enableIMEX: true
+    dropIn: |
+      [agent.kata]
+      visible_cdi_devices = true
+```
+
+```yaml title="pod.yaml"
+env:
+  - name: VISIBLE_CDI_DEVICES
+    value: "nvidia.com/imex-channel=0"
+```
+
+Under the hood kata-deploy appends `nvrc.dcgm=on` and `nvrc.imex=on` to the
+shim's kernel command line, in the same `config.d/30-kernel-params.toml` drop-in
+that carries the proxy and debug settings.
 
 ### defaultShim
 
