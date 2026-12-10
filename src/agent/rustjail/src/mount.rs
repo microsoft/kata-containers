@@ -248,6 +248,31 @@ fn harden_mount_tree(path: &Path, readonly: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_container_device(dev: &LinuxDevice, sysfs: &Path) -> Result<()> {
+    if dev.typ() == oci::LinuxDeviceType::B {
+        return Err(anyhow!(
+            "raw block device {} is not permitted in hardened containers",
+            dev.path().display()
+        ));
+    }
+    if matches!(dev.typ(), oci::LinuxDeviceType::C | oci::LinuxDeviceType::U) {
+        let subsystem = sysfs.join(format!(
+            "dev/char/{}:{}/subsystem",
+            dev.major(),
+            dev.minor()
+        ));
+        let subsystem = fs::canonicalize(&subsystem)
+            .with_context(|| format!("resolve device subsystem {}", subsystem.display()))?;
+        if subsystem.file_name().is_some_and(|name| name == "dax") {
+            return Err(anyhow!(
+                "device-DAX device {} is not permitted in hardened containers",
+                dev.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn init_rootfs(
     cfd_log: RawFd,
     spec: &Spec,
@@ -264,6 +289,11 @@ pub fn init_rootfs(
         .linux()
         .as_ref()
         .ok_or_else(|| anyhow!("Could not get linux configuration from spec"))?;
+    if guest_device_hardening {
+        for dev in linux.devices().as_deref().unwrap_or_default() {
+            validate_container_device(dev, Path::new("/sys"))?;
+        }
+    }
 
     let mut flags = MsFlags::MS_REC;
     let default_propagation = String::new();
@@ -1314,6 +1344,92 @@ mod tests {
             None::<&str>,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn raw_device_restrictions_use_identity_not_name() {
+        let sysfs = tempdir().unwrap();
+        let mut dev = oci::LinuxDeviceBuilder::default()
+            .path("/dev/innocent")
+            .typ(oci::LinuxDeviceType::B)
+            .major(259)
+            .minor(1)
+            .build()
+            .unwrap();
+        assert!(validate_container_device(&dev, sysfs.path())
+            .unwrap_err()
+            .to_string()
+            .contains("raw block"));
+        let subsystem = sysfs.path().join("dev/char/259:1/subsystem");
+        create_dir_all(subsystem.parent().unwrap()).unwrap();
+        let dax = sysfs.path().join("class/dax");
+        let drm = sysfs.path().join("class/drm");
+        create_dir_all(&dax).unwrap();
+        create_dir_all(&drm).unwrap();
+        for typ in [oci::LinuxDeviceType::C, oci::LinuxDeviceType::U] {
+            dev.set_typ(typ);
+            assert!(validate_container_device(&dev, sysfs.path())
+                .unwrap_err()
+                .to_string()
+                .contains("resolve device subsystem"));
+            unix::fs::symlink(&dax, &subsystem).unwrap();
+            assert!(validate_container_device(&dev, sysfs.path())
+                .unwrap_err()
+                .to_string()
+                .contains("device-DAX"));
+            remove_file(&subsystem).unwrap();
+            unix::fs::symlink(&drm, &subsystem).unwrap();
+            validate_container_device(&dev, sysfs.path()).unwrap();
+            remove_file(&subsystem).unwrap();
+        }
+        dev.set_typ(oci::LinuxDeviceType::P);
+        validate_container_device(&dev, sysfs.path()).unwrap();
+    }
+
+    #[test]
+    #[serial(chdir)]
+    fn raw_devices_are_legacy_only() {
+        let root = tempdir().unwrap();
+        create_dir(root.path().join("dev")).unwrap();
+        let mut spec = oci::Spec::default();
+        spec.set_root(Some(
+            oci::RootBuilder::default()
+                .path(root.path())
+                .build()
+                .unwrap(),
+        ));
+        let mut linux = oci::Linux::default();
+        linux.set_devices(Some(vec![
+            oci::LinuxDeviceBuilder::default()
+                .path("/dev/xda")
+                .typ(oci::LinuxDeviceType::B)
+                .major(259)
+                .minor(1)
+                .build()
+                .unwrap(),
+            oci::LinuxDeviceBuilder::default()
+                .path("/dev/dax-alias")
+                .typ(oci::LinuxDeviceType::C)
+                .major(259)
+                .minor(2)
+                .build()
+                .unwrap(),
+        ]));
+        spec.set_linux(Some(linux));
+        let run = |enabled| {
+            init_rootfs(
+                std::io::stdout().as_raw_fd(),
+                &spec,
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+                enabled,
+            )
+        };
+        assert!(run(true).unwrap_err().to_string().contains("raw block"));
+        run(false).unwrap();
+        assert!(root.path().join("dev/xda").exists());
+        assert!(root.path().join("dev/dax-alias").exists());
     }
 
     #[test]
