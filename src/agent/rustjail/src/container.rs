@@ -352,11 +352,23 @@ pub fn init_child() {
     }
 }
 
+fn validate_mount_namespace(init: bool, hardened: bool, to_new: CloneFlags) -> Result<()> {
+    if init && hardened && !to_new.contains(CloneFlags::CLONE_NEWNS) {
+        return Err(anyhow!(
+            "hardened containers must create a private mount namespace"
+        ));
+    }
+    Ok(())
+}
+
 fn do_init_child(cwfd: RawFd) -> Result<()> {
     lazy_static::initialize(&NAMESPACES);
     lazy_static::initialize(&DEFAULT_DEVICES);
 
     let init = std::env::var(INIT)?.eq(format!("{}", true).as_str());
+    let guest_device_hardening = std::env::var(GUEST_DEVICE_HARDENING)?
+        .parse::<bool>()
+        .context("invalid child guest device hardening mode")?;
 
     let no_pivot = std::env::var(NO_PIVOT)?.eq(format!("{}", true).as_str());
     let crfd = std::env::var(CRFD_FD)?.parse::<i32>().unwrap();
@@ -470,6 +482,8 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
             }
         }
     }
+
+    validate_mount_namespace(init, guest_device_hardening, to_new)?;
 
     if to_new.contains(CloneFlags::CLONE_NEWUSER) {
         userns = true;
@@ -601,10 +615,18 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
                 &systemd_cm.paths,
                 &systemd_cm.mounts,
                 bind_device,
+                guest_device_hardening,
             )?;
         } else {
             let fs_cm = fs_cm.unwrap();
-            mount::init_rootfs(cfd_log, &spec, &fs_cm.paths, &fs_cm.mounts, bind_device)?;
+            mount::init_rootfs(
+                cfd_log,
+                &spec,
+                &fs_cm.paths,
+                &fs_cm.mounts,
+                bind_device,
+                guest_device_hardening,
+            )?;
         }
     }
 
@@ -2115,6 +2137,16 @@ mod tests {
     ) -> Result<U, anyhow::Error> {
         let (container, _dir) = new_linux_container();
         container.and_then(op)
+    }
+
+    #[test]
+    fn hardened_init_requires_a_new_mount_namespace() {
+        for flags in [CloneFlags::empty(), CloneFlags::CLONE_NEWNET] {
+            assert!(validate_mount_namespace(true, true, flags).is_err());
+            assert!(validate_mount_namespace(true, false, flags).is_ok());
+            assert!(validate_mount_namespace(false, true, flags).is_ok());
+        }
+        assert!(validate_mount_namespace(true, true, CloneFlags::CLONE_NEWNS).is_ok());
     }
 
     #[test]
