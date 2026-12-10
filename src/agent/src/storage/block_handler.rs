@@ -43,6 +43,32 @@ const MKFS_EXT4: &str = "mkfs.ext4";
 const BLOCK_EMPTYDIR_EXT4_MKFS_OPTS: [&str; 8] =
     ["-O", "^has_journal", "-m", "0", "-i", "163840", "-I", "128"];
 
+pub(crate) fn validate_pmem_storage(storage: &Storage, hardened: bool) -> Result<()> {
+    if hardened && storage.driver == DRIVER_NVDIMM_TYPE {
+        let (flags, _) = kata_sys_util::mount::parse_mount_options(&storage.options)?;
+        if !flags.contains(nix::mount::MsFlags::MS_RDONLY) {
+            return Err(anyhow!("pmem storage must be mounted read-only"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_reused_pmem_mount(path: &str) -> Result<()> {
+    use nix::sys::statvfs::{statvfs, FsFlags};
+    kata_sys_util::mount::get_linux_mount_info(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?;
+    if !statvfs(path)
+        .with_context(|| format!("inspect reused pmem mount {path}"))?
+        .flags()
+        .contains(FsFlags::ST_RDONLY)
+    {
+        return Err(anyhow!(
+            "reused pmem storage {path} is not mounted read-only"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct BlockStorageDriverOptions {
     has_ephemeral_encryption: bool,
@@ -173,6 +199,30 @@ async fn ensure_ext4_filesystem(logger: &Logger, source: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmem_requires_effective_readonly_options_only_when_enabled() {
+        for driver in [DRIVER_NVDIMM_TYPE, DRIVER_BLK_PCI_TYPE] {
+            for hardened in [false, true] {
+                for (options, readonly) in [
+                    (vec![], false),
+                    (vec!["rw"], false),
+                    (vec!["ro", "rw"], false),
+                    (vec!["rw", "ro", "dax"], true),
+                ] {
+                    let storage = Storage {
+                        driver: driver.into(),
+                        options: options.into_iter().map(String::from).collect(),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        validate_pmem_storage(&storage, hardened).is_ok(),
+                        !hardened || driver != DRIVER_NVDIMM_TYPE || readonly
+                    );
+                }
+            }
+        }
+    }
 
     struct TestSecureMountService;
 
@@ -528,10 +578,14 @@ impl StorageHandler for PmemHandler {
         storage: Storage,
         ctx: &mut StorageContext,
     ) -> Result<Arc<dyn StorageDevice>> {
+        validate_pmem_storage(&storage, crate::AGENT_CONFIG.guest_device_hardening)?;
         // Retrieve the device for pmem storage
         wait_for_pmem_device(ctx.sandbox, &storage.source).await?;
 
         let path = common_storage_handler(ctx.logger, &storage)?;
+        if crate::AGENT_CONFIG.guest_device_hardening {
+            validate_reused_pmem_mount(&path)?;
+        }
         new_device(path)
     }
 }
