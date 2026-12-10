@@ -317,6 +317,12 @@ subsystem, not its requested pathname. An unresolved subsystem fails setup.
 Ordinary devices such as GPUs remain available through explicit OCI requests.
 Disabled or exempt containers retain legacy device handling.
 
+The global setting also requires pmem storage requests to be read-only,
+evaluating `ro` and `rw` in order. This check occurs before storage reuse.
+Reused pmem must actually be mounted read-only, not merely requested that way.
+Per-container exemptions do not bypass these shared-storage checks; disabling
+the global setting restores legacy pmem handling.
+
 Named [guest device hardening exemptions](../../how-to/how-to-set-sandbox-config-kata.md#guest-device-hardening-exemptions)
 restore legacy handling without adding capabilities or devices. Kubernetes
 privileged mode does not imply an exemption. Anyone allowed to set the
