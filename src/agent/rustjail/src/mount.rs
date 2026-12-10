@@ -11,11 +11,13 @@ use nix::fcntl::{self, OFlag};
 use nix::mount;
 use nix::mount::{MntFlags, MsFlags};
 use nix::sys::stat::{self, Mode, SFlag};
+use nix::sys::statfs::{statfs, SYSFS_MAGIC};
 use nix::unistd::{self, Gid, Uid};
 use nix::NixPath;
 use oci::{LinuxDevice, Mount, Process, Spec};
 use oci_spec::runtime as oci;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
 use std::os::unix;
@@ -202,6 +204,50 @@ pub fn umount2<P: ?Sized + NixPath>(
     Ok(())
 }
 
+// Recursive bind remounts do not update child mounts. Only add attributes,
+// preserving existing readonly, nosuid and noexec restrictions.
+fn apply_mount_tree_attributes(path: &Path, readonly: bool) -> Result<()> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    let attrs = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_NODEV | if readonly { libc::MOUNT_ATTR_RDONLY } else { 0 },
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: path and attrs remain valid for the duration of the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_RECURSIVE,
+            &attrs,
+            std::mem::size_of::<libc::mount_attr>(),
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("hardening mount tree {}", path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn harden_mount_tree(path: &Path, readonly: bool) -> Result<()> {
+    apply_mount_tree_attributes(path, readonly)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HARDENED_MOUNTS: std::cell::RefCell<Vec<(PathBuf, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn harden_mount_tree(path: &Path, readonly: bool) -> Result<()> {
+    HARDENED_MOUNTS.with(|calls| calls.borrow_mut().push((path.to_path_buf(), readonly)));
+    Ok(())
+}
+
 pub fn init_rootfs(
     cfd_log: RawFd,
     spec: &Spec,
@@ -261,6 +307,9 @@ pub fn init_rootfs(
     )?;
 
     let mut bind_mount_dev = false;
+    if guest_device_hardening {
+        harden_mount_tree(Path::new(rootfs), false)?;
+    }
     let default_mnts = vec![];
     for m in spec.mounts().as_ref().unwrap_or(&default_mnts) {
         let (mut flags, pgflags, data) = parse_mount(m);
@@ -285,7 +334,7 @@ pub fn init_rootfs(
         let mount_typ = m.typ().as_ref().unwrap_or(&default_typ);
         if guest_device_hardening
             && Path::new(mount_dest) == Path::new("/dev")
-            && mount_typ != "tmpfs"
+            && (mount_typ != "tmpfs" || flags.contains(MsFlags::MS_BIND))
         {
             return Err(anyhow!("hardened container /dev must be a private tmpfs"));
         }
@@ -336,6 +385,21 @@ pub fn init_rootfs(
                     None::<&str>,
                 )?;
             }
+        }
+        let private_devices = !flags.contains(MsFlags::MS_BIND)
+            && ((Path::new(mount_dest) == Path::new("/dev") && mount_typ == "tmpfs")
+                || (Path::new(mount_dest) == Path::new("/dev/pts") && mount_typ == "devpts"));
+        if guest_device_hardening && !private_devices {
+            let readonly = mount_typ == "sysfs"
+                || (flags.contains(MsFlags::MS_BIND)
+                    && statfs(
+                        m.source()
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("missing mount source"))?,
+                    )?
+                    .filesystem_type()
+                        == SYSFS_MAGIC);
+            harden_mount_tree(&scoped_join(rootfs, mount_dest)?, readonly)?;
         }
     }
 
@@ -1239,6 +1303,238 @@ mod tests {
     use tempfile::tempdir;
     use test_utils::assert_result;
     use test_utils::skip_if_not_root;
+
+    fn isolate_mounts() {
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS).unwrap();
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn kernel_enforces_recursive_nodev_without_clearing_flags() {
+        skip_if_not_root!();
+        if crate::run_in_fresh_process(
+            "mount::tests::kernel_enforces_recursive_nodev_without_clearing_flags",
+        ) {
+            return;
+        }
+        isolate_mounts();
+        let root = tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+            None::<&str>,
+        )
+        .unwrap();
+        let nested = root.path().join("nested");
+        create_dir(&nested).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &nested,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        for dir in [root.path(), nested.as_path()] {
+            let node = dir.join("null-alias");
+            stat::mknod(
+                &node,
+                SFlag::S_IFCHR,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+                stat::makedev(1, 3),
+            )
+            .unwrap();
+            OpenOptions::new().write(true).open(node).unwrap();
+        }
+        nix::mount::mount(
+            None::<&str>,
+            &nested,
+            None::<&str>,
+            MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .unwrap();
+        apply_mount_tree_attributes(root.path(), false).unwrap();
+        use nix::sys::statvfs::{statvfs, FsFlags};
+        for dir in [root.path(), nested.as_path()] {
+            assert!(statvfs(dir).unwrap().flags().contains(FsFlags::ST_NODEV));
+            let err = OpenOptions::new()
+                .write(true)
+                .open(dir.join("null-alias"))
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+        }
+        assert!(statvfs(root.path())
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_NOSUID | FsFlags::ST_NOEXEC));
+        assert!(statvfs(&nested)
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_RDONLY));
+        nix::mount::umount2(&nested, MntFlags::MNT_DETACH).unwrap();
+        nix::mount::umount2(root.path(), MntFlags::MNT_DETACH).unwrap();
+        assert!(apply_mount_tree_attributes(&root.path().join("missing"), false).is_err());
+    }
+
+    #[test]
+    fn kernel_keeps_sysfs_readonly_and_private_devices_usable() {
+        skip_if_not_root!();
+        if crate::run_in_fresh_process(
+            "mount::tests::kernel_keeps_sysfs_readonly_and_private_devices_usable",
+        ) {
+            return;
+        }
+        isolate_mounts();
+        let root = tempdir().unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            root.path(),
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        apply_mount_tree_attributes(root.path(), false).unwrap();
+        let sys = root.path().join("sys");
+        let dev = root.path().join("dev");
+        create_dir(&sys).unwrap();
+        create_dir(&dev).unwrap();
+        nix::mount::mount(
+            Some("/sys"),
+            &sys,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .unwrap();
+        apply_mount_tree_attributes(&sys, true).unwrap();
+        use nix::sys::statvfs::{statvfs, FsFlags};
+        assert!(statvfs(&sys)
+            .unwrap()
+            .flags()
+            .contains(FsFlags::ST_NODEV | FsFlags::ST_RDONLY));
+        nix::mount::mount(
+            Some("tmpfs"),
+            &dev,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID,
+            None::<&str>,
+        )
+        .unwrap();
+        let node = dev.join("null");
+        stat::mknod(
+            &node,
+            SFlag::S_IFCHR,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+            stat::makedev(1, 3),
+        )
+        .unwrap();
+        OpenOptions::new().write(true).open(node).unwrap();
+        let pts = dev.join("pts");
+        create_dir(&pts).unwrap();
+        nix::mount::mount(
+            Some("devpts"),
+            &pts,
+            Some("devpts"),
+            MsFlags::MS_NOSUID,
+            Some("newinstance"),
+        )
+        .unwrap();
+        assert!(!statvfs(&pts).unwrap().flags().contains(FsFlags::ST_NODEV));
+        nix::mount::umount2(&pts, MntFlags::MNT_DETACH).unwrap();
+        nix::mount::umount2(&dev, MntFlags::MNT_DETACH).unwrap();
+        nix::mount::umount2(&sys, MntFlags::MNT_DETACH).unwrap();
+        nix::mount::umount2(root.path(), MntFlags::MNT_DETACH).unwrap();
+    }
+
+    #[test]
+    #[serial(chdir)]
+    fn hardening_covers_mounts_except_private_devices() {
+        let root = tempdir().unwrap();
+        let volume = tempdir().unwrap();
+        let mut spec = oci::Spec::default();
+        spec.set_root(Some(
+            oci::RootBuilder::default()
+                .path(root.path())
+                .build()
+                .unwrap(),
+        ));
+        spec.set_linux(Some(oci::Linux::default()));
+        spec.set_mounts(Some(
+            [
+                ("/dev", "tmpfs", "tmpfs"),
+                ("/dev/pts", "devpts", "devpts"),
+                ("/tmp", "tmpfs", "tmpfs"),
+                ("/volume", "bind", volume.path().to_str().unwrap()),
+                ("/sys", "sysfs", "sysfs"),
+                ("/sys-alias", "bind", "/sys"),
+            ]
+            .iter()
+            .copied()
+            .map(|(dest, typ, source)| {
+                oci::MountBuilder::default()
+                    .destination(dest)
+                    .typ(typ)
+                    .source(source)
+                    .options(if typ == "bind" {
+                        vec!["rbind".into(), "rw".into(), "dev".into()]
+                    } else {
+                        vec!["rw".into(), "dev".into()]
+                    })
+                    .build()
+                    .unwrap()
+            })
+            .collect(),
+        ));
+        let expected = vec![
+            (root.path().to_path_buf(), false),
+            (root.path().join("tmp"), false),
+            (root.path().join("volume"), false),
+            (root.path().join("sys"), true),
+            (root.path().join("sys-alias"), true),
+        ];
+        for enabled in [false, true] {
+            create_dir(root.path().join("dev")).unwrap();
+            HARDENED_MOUNTS.with(|calls| calls.borrow_mut().clear());
+            init_rootfs(
+                std::io::stdout().as_raw_fd(),
+                &spec,
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+                enabled,
+            )
+            .unwrap();
+            assert_eq!(
+                HARDENED_MOUNTS.with(|calls| calls.take()),
+                if enabled { expected.clone() } else { vec![] }
+            );
+            remove_dir_all(root.path().join("dev")).unwrap();
+        }
+        let dev = &mut spec.mounts_mut().as_mut().unwrap()[0];
+        dev.set_options(Some(vec!["rbind".into()]));
+        assert!(init_rootfs(
+            std::io::stdout().as_raw_fd(),
+            &spec,
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            true
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("private tmpfs"));
+    }
 
     #[test]
     #[serial(chdir)]
