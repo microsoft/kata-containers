@@ -94,7 +94,7 @@ impl Action {
             Self::Install
             | Self::InstallStageHostCheck
             | Self::InstallStageArtifacts
-            | Self::InstallStageCri => config.validate_nvrc_enable_dcgm(),
+            | Self::InstallStageCri => config.validate_nvrc_settings(),
             Self::Cleanup
             | Self::CleanupStageRevertCri
             | Self::CleanupStageRemoveArtifacts
