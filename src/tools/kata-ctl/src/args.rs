@@ -19,6 +19,9 @@ use thiserror::Error;
 pub struct KataCtlCli {
     #[clap(subcommand)]
     pub command: Option<Commands>,
+    /// Path to the Kata runtime configuration file.
+    #[clap(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
     #[clap(short, long, value_enum, value_parser = parse_log_level)]
     /// Sets the minimum log level required for log messages to be displayed. Default is 'info'.
     /// Valid values are: trace, debug, info, warning, error, critical
@@ -73,6 +76,9 @@ pub enum Commands {
     /// Start a monitor to get metrics of Kata Containers
     Monitor(MonitorArgument),
 
+    /// Manage VM snapshots
+    Snapshot(SnapshotArgs),
+
     /// Display version details
     Version,
 
@@ -124,6 +130,80 @@ pub enum FactorySubCommand {
 
     /// Query the status of VM factory
     Status,
+}
+
+#[derive(Parser, Debug)]
+pub struct SnapshotArgs {
+    #[command(subcommand)]
+    pub command: SnapshotSubCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SnapshotSubCommand {
+    /// Snapshot a running sandbox VM into a caller-chosen directory
+    Create(SnapshotCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotCreateArgs {
+    /// Target sandbox ID or unique ID prefix
+    #[arg(long)]
+    pub sandbox_id: String,
+
+    /// Absolute destination directory, which must not already exist
+    #[arg(long, value_name = "DIR")]
+    pub path: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_factory_with_config() {
+        let config_path = PathBuf::from("/tmp/configuration.toml");
+        let args = KataCtlCli::try_parse_from([
+            "kata-ctl",
+            "--config",
+            config_path.to_str().unwrap(),
+            "factory",
+            "init",
+        ])
+        .unwrap();
+
+        assert_eq!(args.config, Some(config_path));
+        assert!(matches!(
+            args.command,
+            Some(Commands::Factory(FactoryArgs {
+                command: FactorySubCommand::Init
+            }))
+        ));
+    }
+
+    #[test]
+    fn parse_snapshot_create() {
+        let args = KataCtlCli::try_parse_from([
+            "kata-ctl",
+            "snapshot",
+            "create",
+            "--sandbox-id",
+            "0123456789ab",
+            "--path",
+            "/var/lib/kata-containers/snapshots/example",
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            args.command,
+            Some(Commands::Snapshot(SnapshotArgs {
+                command: SnapshotSubCommand::Create(SnapshotCreateArgs {
+                    sandbox_id,
+                    path,
+                })
+            })) if sandbox_id == "0123456789ab"
+                && path.as_path() == std::path::Path::new("/var/lib/kata-containers/snapshots/example")
+        ));
+    }
 }
 
 #[derive(Debug, Args)]

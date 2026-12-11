@@ -137,6 +137,12 @@ pub struct CreateContainerRequest {
 }
 
 #[derive(PartialEq, Clone, Default)]
+pub struct PrepareGuestMountRequest {
+    pub path: String,
+    pub directory: bool,
+}
+
+#[derive(PartialEq, Clone, Default)]
 pub struct ContainerID {
     pub container_id: String,
 }
@@ -521,6 +527,11 @@ pub struct SetGuestDateTimeRequest {
 }
 
 #[derive(PartialEq, Clone, Default)]
+pub struct SetHostnameRequest {
+    pub hostname: String,
+}
+
+#[derive(PartialEq, Clone, Default)]
 pub struct AgentDetails {
     pub version: String,
     pub init_daemon: bool,
@@ -547,6 +558,7 @@ pub struct CopyFileRequest {
     pub gid: i32,
     pub offset: i64,
     pub data: ::std::vec::Vec<u8>,
+    pub preserve_inode: bool,
 }
 
 #[derive(PartialEq, Clone, Default, Debug)]

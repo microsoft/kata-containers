@@ -11,6 +11,7 @@ use crate::{
 
 use anyhow::Result;
 use async_trait::async_trait;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -79,6 +80,20 @@ pub trait Sandbox: Send + Sync {
     // metrics function
     async fn agent_metrics(&self) -> Result<String>;
     async fn hypervisor_metrics(&self) -> Result<String>;
+
+    async fn snapshot(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        destination: &Path,
+    ) -> Result<()>;
+
+    async fn activate_restore(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        target_id: &str,
+    ) -> Result<bool>;
+
+    async fn persist_runtime_state(&self) -> Result<()>;
 
     // set agent policy
     async fn set_policy(&self, policy: &str) -> Result<()>;

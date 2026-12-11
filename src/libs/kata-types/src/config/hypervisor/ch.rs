@@ -90,9 +90,6 @@ impl ConfigPlugin for CloudHypervisorConfig {
                 ch.machine_info.entropy_source = default::DEFAULT_CH_ENTROPY_SOURCE.to_string();
             }
 
-            if ch.memory_info.default_memory == 0 {
-                ch.memory_info.default_memory = default::DEFAULT_CH_MEMORY_SIZE_MB;
-            }
             if ch.memory_info.memory_slots == 0 {
                 ch.memory_info.memory_slots = default::DEFAULT_CH_MEMORY_SLOTS;
             }
@@ -153,12 +150,6 @@ impl ConfigPlugin for CloudHypervisorConfig {
                     ch.device_info.default_bridges,
                 )));
             }
-
-            if ch.memory_info.default_memory < MIN_CH_MEMORY_SIZE_MB {
-                return Err(std::io::Error::other(format!(
-                    "CH hypervisor has minimal memory limitation {MIN_CH_MEMORY_SIZE_MB}",
-                )));
-            }
         }
 
         Ok(())
@@ -168,7 +159,7 @@ impl ConfigPlugin for CloudHypervisorConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::hypervisor::Hypervisor;
+    use crate::config::hypervisor::{Hypervisor, MemoryInfo, MemoryRestoreMode};
 
     #[test]
     fn test_validate_cpu_limits() {
@@ -203,5 +194,20 @@ mod tests {
                 "boot_vcpus={boot_vcpus}, max_vcpus={max_vcpus}"
             );
         }
+    }
+
+    #[test]
+    fn test_memory_restore_mode_defaults_to_copyonwrite() {
+        let memory_info: MemoryInfo = toml::from_str("default_memory = 128").unwrap();
+        assert_eq!(
+            memory_info.memory_restore_mode,
+            MemoryRestoreMode::CopyOnWrite
+        );
+
+        let config = Hypervisor::default();
+        assert_eq!(
+            config.memory_info.memory_restore_mode,
+            MemoryRestoreMode::CopyOnWrite
+        );
     }
 }

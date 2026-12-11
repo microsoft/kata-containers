@@ -481,7 +481,7 @@ impl ShareFsVolume {
                     let guest_path = generate_copy_file_guest_path(cid, m.destination())
                         .context("generate path failed")?;
                     // Copy a single file
-                    Self::copy_file_to_guest(&src, &guest_path, &agent)
+                    Self::copy_file_to_guest(&src, &guest_path, &agent, false)
                         .await
                         .context("copy file to guest")?;
 
@@ -608,10 +608,11 @@ impl ShareFsVolume {
         Ok(volume)
     }
 
-    async fn copy_file_to_guest(
+    pub(crate) async fn copy_file_to_guest(
         src: &Path,
         guest_path: &str,
         agent: &Arc<dyn Agent>,
+        preserve_inode: bool,
     ) -> Result<()> {
         let file_metadata = std::fs::metadata(src)
             .with_context(|| format!("Failed to read metadata from file: {src:?}"))?;
@@ -639,6 +640,7 @@ impl ShareFsVolume {
                 file_mode: file_metadata.mode(),
                 data: chunk,
                 offset,
+                preserve_inode,
                 ..Default::default()
             };
             agent.copy_file(r).await.with_context(|| {
@@ -659,7 +661,7 @@ impl ShareFsVolume {
         Ok(())
     }
 
-    async fn copy_directory_to_guest(
+    pub(crate) async fn copy_directory_to_guest(
         src: &Path,
         guest_path: &str,
         agent: &Arc<dyn Agent>,
@@ -703,6 +705,34 @@ impl ShareFsVolume {
     }
 }
 
+pub(crate) async fn refresh_guest_path(
+    source: &Path,
+    guest_path: &str,
+    agent: &Arc<dyn Agent>,
+) -> Result<()> {
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("canonicalize target mount source {}", source.display()))?;
+    let metadata = std::fs::symlink_metadata(&source)?;
+    if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
+        return Err(anyhow!(
+            "unsupported target mount source {}",
+            source.display()
+        ));
+    }
+    agent
+        .prepare_guest_mount(agent::PrepareGuestMountRequest {
+            path: guest_path.to_string(),
+            directory: metadata.is_dir(),
+        })
+        .await?;
+    if metadata.is_dir() {
+        ShareFsVolume::copy_directory_to_guest(&source, guest_path, agent).await
+    } else {
+        ShareFsVolume::copy_file_to_guest(&source, guest_path, agent, true).await
+    }
+}
+
 #[async_trait]
 impl Volume for ShareFsVolume {
     fn get_volume_mount(&self) -> anyhow::Result<Vec<oci::Mount>> {
@@ -711,6 +741,24 @@ impl Volume for ShareFsVolume {
 
     fn get_storage(&self) -> Result<Vec<agent::Storage>> {
         Ok(self.storages.clone())
+    }
+
+    fn snapshot_guest_mounts(&self) -> Result<Vec<(String, String)>> {
+        if self.share_fs.is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .mount
+            .iter()
+            .filter_map(|mount| {
+                mount.source().as_ref().map(|source| {
+                    (
+                        mount.destination().display().to_string(),
+                        source.display().to_string(),
+                    )
+                })
+            })
+            .collect())
     }
 
     async fn cleanup(&self, _device_manager: &RwLock<DeviceManager>) -> Result<()> {
@@ -918,7 +966,7 @@ async fn copy_dir_recursively<P: AsRef<Path>>(
                 // push back the sub-dir into queue to handle it in time
                 queue.push_back((entry_path, dest_path));
             } else if metadata.is_file() {
-                ShareFsVolume::copy_file_to_guest(&entry_path, &dest_path, agent)
+                ShareFsVolume::copy_file_to_guest(&entry_path, &dest_path, agent, false)
                     .await
                     .context(format!("copy file: {entry_path:?} -> {dest_path:?}"))?;
             }
