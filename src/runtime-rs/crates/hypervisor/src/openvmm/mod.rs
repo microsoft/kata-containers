@@ -259,6 +259,11 @@ impl Hypervisor for OpenVmm {
         inner.guest_memory_block_size_mb()
     }
 
+    async fn guest_numa_topology(&self) -> Option<crate::numa::GuestNumaTopology> {
+        let inner = self.inner.read().await;
+        inner.numa_topology.clone()
+    }
+
     async fn resize_memory(&self, new_mem_mb: u32) -> Result<(u32, MemoryConfig)> {
         let mut inner = self.inner.write().await;
         inner.resize_memory(new_mem_mb).await

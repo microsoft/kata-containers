@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use kata_types::config::hypervisor::snp_igvm_enabled;
 use kata_types::config::KATA_PATH;
 use protobuf::MessageField;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::TryInto;
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
@@ -32,6 +32,7 @@ use super::{
 use crate::device::driver::vfio_device::{DeviceAddress, VfioDeviceModern};
 use crate::device::pci_path::{PciPath, PciSlot};
 use crate::kernel_param::KernelParams;
+use crate::numa::{self, GuestNumaTopology};
 use crate::utils::{get_jailer_root, get_sandbox_path};
 use crate::{
     DeviceType, MemoryConfig, ProtectionDeviceConfig, VcpuThreadIds, VmmState, KATA_BLK_DEV_TYPE,
@@ -53,6 +54,15 @@ const OPENVMM_GPU_RC_FIRST_BUS: u8 = 128;
 const OPENVMM_GPU_RC_BUS_SPAN: u8 = 16;
 const OPENVMM_GPU_HIGH_MMIO_SIZE: u64 = 2 << 40;
 const OPENVMM_GPU_LOW_MMIO_SIZE: u64 = 64 << 20;
+// The root complexes of guest NUMA nodes other than node 0 take the top of
+// rc0's bus range, each with its root bus plus one bus per root port, rounded
+// up. rc0 keeps enough buses for its fixed, hotplug and VFIO ports.
+const OPENVMM_NUMA_RC_BUS_ALIGN: u8 = 8;
+const OPENVMM_RC0_MIN_BUSES: u8 = 72;
+// Per root port of those root complexes: room for the 32-bit BAR of a GPU
+// (16 MiB) or an NVSwitch (32 MiB), aligned, inside its bridge window.
+const OPENVMM_NUMA_RC_LOW_MMIO_PER_PORT: u64 = 64 << 20;
+const OPENVMM_NUMA_RC_HIGH_MMIO_SIZE: u64 = 2 << 40;
 // Memoryless NUMA nodes per coherent GPU, bound to it through SRAT Generic
 // Initiator affinity; the NVIDIA driver onlines its coherent memory into them.
 // Three per GPU keeps four GPUs within the guest MAX_NUMNODES of 16.
@@ -81,6 +91,62 @@ enum VfioPcieLocation {
         node: u32,
         coherent_bar: CoherentBar,
     },
+    /// On the root complex of a guest NUMA node other than node 0.
+    NumaNode {
+        node: u32,
+        start_bus: u8,
+        end_bus: u8,
+    },
+}
+
+/// Where VFIO devices go when the guest has several NUMA nodes.
+#[derive(Debug)]
+struct VfioNumaPlacement {
+    /// The guest NUMA node of each host BDF that is not on guest node 0.
+    guest_nodes: HashMap<String, u32>,
+    /// The first NUMA node of the coherent GPUs' Generic Initiators, right
+    /// after the memory nodes.
+    first_gi_node: u32,
+}
+
+impl Default for VfioNumaPlacement {
+    fn default() -> Self {
+        Self {
+            guest_nodes: HashMap::new(),
+            first_gi_node: 1,
+        }
+    }
+}
+
+impl VfioNumaPlacement {
+    /// Places each device on the guest NUMA node of its host NUMA node.
+    fn new(topology: Option<&GuestNumaTopology>, host_nodes: &HashMap<String, u32>) -> Self {
+        let Some(topology) = topology else {
+            return Self::default();
+        };
+        let mut guest_nodes = HashMap::new();
+        if topology.nodes.len() > 1 {
+            for (host_bdf, host_node) in host_nodes {
+                match topology.guest_node(*host_node) {
+                    Some(0) => {}
+                    Some(node) => {
+                        guest_nodes.insert(host_bdf.clone(), node);
+                    }
+                    None => warn!(
+                        sl!(),
+                        "openvmm: VFIO device {} is on host NUMA node {}, outside the guest \
+                         NUMA topology",
+                        host_bdf,
+                        host_node
+                    ),
+                }
+            }
+        }
+        Self {
+            guest_nodes,
+            first_gi_node: topology.nodes.len().max(1) as u32,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +212,7 @@ struct VfioPciePlan {
     assignments: Vec<VfioPcieAssignment>,
     devices: Vec<PlannedVfioDevice>,
     rc0_port_count: u8,
+    rc0_end_bus: u8,
 }
 
 fn build_kernel_cmdline(
@@ -471,12 +538,50 @@ fn selected_coherent_bar(host_bdf: &str) -> Result<Option<CoherentBar>> {
     }
 }
 
-fn plan_vfio_devices(pending_devices: Vec<PendingVfioDevice>) -> Result<VfioPciePlan> {
-    plan_vfio_devices_with(pending_devices, selected_coherent_bar)
+fn plan_vfio_devices(
+    pending_devices: Vec<PendingVfioDevice>,
+    placement: &VfioNumaPlacement,
+) -> Result<VfioPciePlan> {
+    plan_vfio_devices_with(pending_devices, placement, selected_coherent_bar)
+}
+
+/// The bus ranges of the guest NUMA node root complexes, given how many
+/// devices each holds, and the last bus left to rc0.
+/// The (first, last) bus of each guest NUMA node root complex.
+type NumaRootBuses = HashMap<u32, (u8, u8)>;
+
+fn plan_numa_root_buses(ports_per_node: &BTreeMap<u32, u8>) -> Result<(NumaRootBuses, u8)> {
+    let spans = ports_per_node
+        .iter()
+        .map(|(node, ports)| {
+            let span = u16::from(*ports + 1).next_multiple_of(u16::from(OPENVMM_NUMA_RC_BUS_ALIGN));
+            (*node, span)
+        })
+        .collect::<Vec<_>>();
+    let total: u16 = spans.iter().map(|(_, span)| span).sum();
+    let first_bus = u16::from(OPENVMM_GPU_RC_FIRST_BUS)
+        .checked_sub(total)
+        .filter(|first_bus| *first_bus >= u16::from(OPENVMM_RC0_MIN_BUSES))
+        .ok_or_else(|| {
+            anyhow!(
+                "openvmm: the root complexes of {} guest NUMA nodes need {} PCI buses, more than \
+                 rc0 can spare",
+                spans.len(),
+                total
+            )
+        })?;
+    let mut buses = HashMap::new();
+    let mut start = first_bus;
+    for (node, span) in spans {
+        buses.insert(node, (start as u8, (start + span - 1) as u8));
+        start += span;
+    }
+    Ok((buses, (first_bus - 1) as u8))
 }
 
 fn plan_vfio_devices_with<F>(
     pending_devices: Vec<PendingVfioDevice>,
+    placement: &VfioNumaPlacement,
     mut coherent_bar: F,
 ) -> Result<VfioPciePlan>
 where
@@ -503,10 +608,26 @@ where
     } else {
         OPENVMM_VFIO_COLDPLUG_PORT_COUNT
     };
+    // Ordinary devices of guest NUMA nodes other than node 0 get one root
+    // complex per node, so that the guest sees their NUMA proximity (_PXM).
+    let mut ports_per_node = BTreeMap::new();
+    for (host_bdf, bar) in &all_bdfs {
+        if let (None, Some(node)) = (bar, placement.guest_nodes.get(host_bdf)) {
+            *ports_per_node.entry(*node).or_insert(0u8) += 1;
+        }
+    }
+    let (numa_buses, rc0_end_bus) = plan_numa_root_buses(&ports_per_node)?;
+
     let mut assignments = Vec::with_capacity(all_bdfs.len());
     let mut rc0_index = 0u8;
     let mut gpu_index = 0u8;
+    let mut numa_indexes: HashMap<u32, u8> = HashMap::new();
     for (host_bdf, coherent_bar) in all_bdfs {
+        let numa_node = placement
+            .guest_nodes
+            .get(&host_bdf)
+            .copied()
+            .filter(|_| coherent_bar.is_none());
         let (port_name, slot, pci_path, location) = if let Some(coherent_bar) = coherent_bar {
             let max_gpu_rcs = (u16::from(u8::MAX) + 1 - u16::from(OPENVMM_GPU_RC_FIRST_BUS))
                 / u16::from(OPENVMM_GPU_RC_BUS_SPAN);
@@ -529,8 +650,26 @@ where
                 VfioPcieLocation::Dedicated {
                     index,
                     start_bus,
-                    node: 1 + u32::from(index) * OPENVMM_GPU_GI_NODES,
+                    node: placement.first_gi_node + u32::from(index) * OPENVMM_GPU_GI_NODES,
                     coherent_bar,
+                },
+            )
+        } else if let Some(node) = numa_node {
+            let (start_bus, end_bus) = numa_buses[&node];
+            let index = numa_indexes.entry(node).or_insert(0);
+            let slot = PciSlot::new(*index, 0)?;
+            *index += 1;
+            let pci_path =
+                PciPath::new_with_root_bus(Some(start_bus), vec![slot, PciSlot::new(0, 0)?])
+                    .context("openvmm: failed to build NUMA node VFIO guest PCI path")?;
+            (
+                format!("numa{node}vfio{}", slot.device()),
+                slot,
+                pci_path,
+                VfioPcieLocation::NumaNode {
+                    node,
+                    start_bus,
+                    end_bus,
                 },
             )
         } else {
@@ -595,21 +734,63 @@ where
         assignments,
         devices,
         rc0_port_count,
+        rc0_end_bus,
     })
 }
 
-fn make_pcie_root_complex(root_ports: Vec<vmservice::PciePort>) -> vmservice::PcieRootComplex {
+fn make_pcie_root_complex(
+    root_ports: Vec<vmservice::PciePort>,
+    end_bus: u8,
+    node: Option<u32>,
+) -> vmservice::PcieRootComplex {
     vmservice::PcieRootComplex {
         name: "rc0".to_string(),
         segment: 0,
         start_bus: 0,
-        end_bus: 127,
+        end_bus: u32::from(end_bus),
         low_mmio: OPENVMM_RC0_LOW_MMIO_SIZE,
         high_mmio: OPENVMM_RC0_HIGH_MMIO_SIZE,
         preserve_bars: false,
+        node,
         root_ports,
         ..Default::default()
     }
+}
+
+/// One root complex per guest NUMA node other than node 0, holding that
+/// node's ordinary VFIO devices.
+fn make_numa_root_complexes(assignments: &[VfioPcieAssignment]) -> Vec<vmservice::PcieRootComplex> {
+    let mut root_complexes: BTreeMap<u32, vmservice::PcieRootComplex> = BTreeMap::new();
+    for assignment in assignments {
+        let VfioPcieLocation::NumaNode {
+            node,
+            start_bus,
+            end_bus,
+        } = assignment.location
+        else {
+            continue;
+        };
+        let root_complex = root_complexes
+            .entry(node)
+            .or_insert_with(|| vmservice::PcieRootComplex {
+                name: format!("numarc{node}"),
+                segment: 0,
+                start_bus: u32::from(start_bus),
+                end_bus: u32::from(end_bus),
+                high_mmio: OPENVMM_NUMA_RC_HIGH_MMIO_SIZE,
+                preserve_bars: false,
+                node: Some(node),
+                ..Default::default()
+            });
+        root_complex.low_mmio += OPENVMM_NUMA_RC_LOW_MMIO_PER_PORT;
+        root_complex.root_ports.push(make_pcie_port(
+            &assignment.port_name,
+            assignment.slot,
+            false,
+            Some(vfio_device_kind(assignment.host_bdf.clone(), None)),
+        ));
+    }
+    root_complexes.into_values().collect()
 }
 
 fn make_coherent_gpu_root_complex(
@@ -685,17 +866,56 @@ fn make_coherent_gpu_root_complex(
     })
 }
 
-fn make_numa_config(memory_mb: u64, gi_node_count: u32) -> vmservice::NumaConfig {
+/// The guest NUMA nodes: the memory nodes (one, or those of the guest NUMA
+/// topology), then the memoryless Generic Initiator nodes of the coherent GPUs.
+fn make_numa_config(
+    memory_mb: u64,
+    gi_node_count: u32,
+    topology: Option<&GuestNumaTopology>,
+) -> vmservice::NumaConfig {
     // transparent_hugepages stays unset, so OpenVMM backs guest RAM with
     // transparent hugepages as it does for memory_config.
-    let mut nodes = vec![vmservice::NumaNode {
-        memory: MessageField::some(vmservice::NodeMemoryConfig {
-            memory_mb,
-            ..Default::default()
-        }),
-        vps: MessageField::none(),
-        ..Default::default()
-    }];
+    let (mut nodes, distances) = match topology {
+        Some(topology) => (
+            topology
+                .nodes
+                .iter()
+                .map(|node| vmservice::NumaNode {
+                    memory: MessageField::some(vmservice::NodeMemoryConfig {
+                        memory_mb: node.memory_mb,
+                        host_numa_node: node.memory_host_node,
+                        ..Default::default()
+                    }),
+                    vps: MessageField::some(vmservice::VpAssignment {
+                        vp_index: node.vcpus.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+            topology
+                .distances
+                .iter()
+                .map(|(src, dst, distance)| vmservice::NumaDistance {
+                    src: *src,
+                    dst: *dst,
+                    distance: *distance,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        None => (
+            vec![vmservice::NumaNode {
+                memory: MessageField::some(vmservice::NodeMemoryConfig {
+                    memory_mb,
+                    ..Default::default()
+                }),
+                vps: MessageField::none(),
+                ..Default::default()
+            }],
+            Vec::new(),
+        ),
+    };
     nodes.extend((0..gi_node_count).map(|_| vmservice::NumaNode {
         memory: MessageField::none(),
         vps: MessageField::some(vmservice::VpAssignment::default()),
@@ -703,6 +923,7 @@ fn make_numa_config(memory_mb: u64, gi_node_count: u32) -> vmservice::NumaConfig
     }));
     vmservice::NumaConfig {
         nodes,
+        distances,
         ..Default::default()
     }
 }
@@ -711,11 +932,17 @@ fn make_numa_config(memory_mb: u64, gi_node_count: u32) -> vmservice::NumaConfig
 /// references.
 fn make_pcie_topology(
     root_ports: Vec<vmservice::PciePort>,
-    assignments: &[VfioPcieAssignment],
+    plan: &VfioPciePlan,
+    rc0_node: Option<u32>,
 ) -> Result<(vmservice::PcieTopologyConfig, u32)> {
-    let mut root_complexes = vec![make_pcie_root_complex(root_ports)];
+    let mut root_complexes = vec![make_pcie_root_complex(
+        root_ports,
+        plan.rc0_end_bus,
+        rc0_node,
+    )];
+    root_complexes.extend(make_numa_root_complexes(&plan.assignments));
     let mut generic_initiators = Vec::new();
-    for assignment in assignments {
+    for assignment in &plan.assignments {
         if let VfioPcieLocation::Dedicated { node, .. } = assignment.location {
             root_complexes.push(make_coherent_gpu_root_complex(assignment)?);
             generic_initiators.extend((node..node + OPENVMM_GPU_GI_NODES).map(|node| {
@@ -753,11 +980,52 @@ pub(super) fn mac_address(device: &crate::NetworkDevice, index: usize) -> String
 }
 
 impl OpenVmmInner {
+    /// Plans the guest NUMA topology (`enable_numa`) from the host topology
+    /// and the host NUMA nodes of the VFIO devices.
+    fn plan_guest_numa(
+        &self,
+        vfio_host_numa_nodes: &HashMap<String, u32>,
+    ) -> Result<Option<GuestNumaTopology>> {
+        if !self.config.numa_info.enable_numa {
+            return Ok(None);
+        }
+        let mut device_host_nodes: Vec<u32> = vfio_host_numa_nodes.values().copied().collect();
+        device_host_nodes.sort_unstable();
+        device_host_nodes.dedup();
+        let request = numa::NumaRequest {
+            mapping: self.config.numa_info.numa_mapping.clone(),
+            vcpus: self.config.cpu_info.default_vcpus.ceil() as u32,
+            memory_mb: u64::from(self.config.memory_info.default_memory),
+            device_host_nodes,
+        };
+        let topology = numa::plan_guest_numa(&request, &numa::SysfsHostNuma::default())
+            .context("openvmm: failed to plan the guest NUMA topology")?;
+        match &topology {
+            Some(topology) => {
+                for (index, node) in topology.nodes.iter().enumerate() {
+                    info!(
+                        sl!(),
+                        "openvmm: guest NUMA node {}: host nodes {:?}, {} MiB (bound to host node \
+                         {:?}), vCPUs {:?}",
+                        index,
+                        node.host_nodes,
+                        node.memory_mb,
+                        node.memory_host_node,
+                        node.vcpus
+                    );
+                }
+            }
+            None => info!(sl!(), "openvmm: no guest NUMA topology to build"),
+        }
+        Ok(topology)
+    }
+
     pub(crate) async fn prepare_vm(&mut self, id: &str, netns: Option<String>) -> Result<()> {
         info!(sl!(), "openvmm: prepare_vm id={}", id);
         self.id = id.to_string();
         self.state = VmmState::NotReady;
         self.pending_devices.clear();
+        self.numa_topology = None;
         self.reset_hotplug_ports();
         self.vm_path = get_sandbox_path(id);
         self.jailer_root = get_jailer_root(id);
@@ -832,6 +1100,7 @@ impl OpenVmmInner {
         let mut agent_vsock_port = None;
         let mut snp_launch_host_data: Option<[u8; 32]> = None;
         let mut pending_vfio_devices = Vec::new();
+        let mut vfio_host_numa_nodes = HashMap::new();
 
         for dev in &pending {
             match dev {
@@ -987,6 +1256,12 @@ impl OpenVmmInner {
                     } else {
                         vfio_device.device.devices.clone()
                     };
+                    for device in &group_devices {
+                        if let (DeviceAddress::Pci(bdf), Some(node)) = (&device.addr, device.numa_node)
+                        {
+                            vfio_host_numa_nodes.insert(bdf.to_string(), node as u32);
+                        }
+                    }
                     let host_bdfs = group_devices
                         .iter()
                         .map(|device| match &device.addr {
@@ -1015,7 +1290,18 @@ impl OpenVmmInner {
             }
         }
 
-        let vfio_plan = plan_vfio_devices(pending_vfio_devices)?;
+        // OpenVMM's SNP guests are described by their IGVM file, with a plain
+        // memory configuration.
+        let numa_topology = if use_snp_igvm {
+            if self.config.numa_info.enable_numa {
+                warn!(sl!(), "openvmm: enable_numa is ignored for SNP guests");
+            }
+            None
+        } else {
+            self.plan_guest_numa(&vfio_host_numa_nodes)?
+        };
+        let vfio_placement = VfioNumaPlacement::new(numa_topology.as_ref(), &vfio_host_numa_nodes);
+        let vfio_plan = plan_vfio_devices(pending_vfio_devices, &vfio_placement)?;
         for device in &vfio_plan.devices {
             info!(
                 sl!(),
@@ -1088,18 +1374,31 @@ impl OpenVmmInner {
         }
 
         for assignment in &vfio_plan.assignments {
-            if let VfioPcieLocation::Dedicated { node, .. } = assignment.location {
-                info!(
+            match assignment.location {
+                VfioPcieLocation::Dedicated { node, .. } => info!(
                     sl!(),
                     "openvmm: coherent GPU {} on {} at guest path {} (NUMA node {})",
                     assignment.host_bdf,
                     assignment.port_name,
                     assignment.pci_path,
                     node
-                );
+                ),
+                VfioPcieLocation::NumaNode { node, .. } => info!(
+                    sl!(),
+                    "openvmm: VFIO device {} on {} at guest path {} (NUMA node {})",
+                    assignment.host_bdf,
+                    assignment.port_name,
+                    assignment.pci_path,
+                    node
+                ),
+                VfioPcieLocation::Rc0 { .. } => {}
             }
         }
-        let (pcie, gi_node_count) = make_pcie_topology(root_ports, &vfio_plan.assignments)?;
+        let rc0_node = numa_topology
+            .as_ref()
+            .filter(|topology| topology.nodes.len() > 1)
+            .map(|_| 0);
+        let (pcie, gi_node_count) = make_pcie_topology(root_ports, &vfio_plan, rc0_node)?;
 
         // Guest RAM is described through numa_config, even for a single-node
         // guest, so that coherent GPUs can add their memoryless Generic
@@ -1116,9 +1415,14 @@ impl OpenVmmInner {
         } else {
             (
                 MessageField::none(),
-                MessageField::some(make_numa_config(memory_mb, gi_node_count)),
+                MessageField::some(make_numa_config(
+                    memory_mb,
+                    gi_node_count,
+                    numa_topology.as_ref(),
+                )),
             )
         };
+        self.numa_topology = numa_topology;
         let iommufds = if gi_node_count > 0 {
             vec![vmservice::IommufdConfig {
                 id: OPENVMM_GPU_IOMMUFD_ID.to_string(),
@@ -1329,6 +1633,20 @@ mod tests {
     use super::*;
     use crate::SevSnpConfig;
 
+    fn plan_single_node(pending_devices: Vec<PendingVfioDevice>) -> Result<VfioPciePlan> {
+        plan_vfio_devices(pending_devices, &VfioNumaPlacement::default())
+    }
+
+    fn plan_single_node_with<F>(
+        pending_devices: Vec<PendingVfioDevice>,
+        coherent_bar: F,
+    ) -> Result<VfioPciePlan>
+    where
+        F: FnMut(&str) -> Result<Option<CoherentBar>>,
+    {
+        plan_vfio_devices_with(pending_devices, &VfioNumaPlacement::default(), coherent_bar)
+    }
+
     fn pending_vfio_device(primary_bdf: &str, host_bdfs: &[&str]) -> Result<PendingVfioDevice> {
         PendingVfioDevice::new(
             Arc::new(Mutex::new(VfioDeviceModern::default())),
@@ -1340,7 +1658,7 @@ mod tests {
 
     #[test]
     fn vfio_assignments_are_deterministic_and_track_the_actual_primary() {
-        let plan = plan_vfio_devices(vec![pending_vfio_device(
+        let plan = plan_single_node(vec![pending_vfio_device(
             "0000:02:00.0",
             &["0000:02:00.0", "0000:01:00.0"],
         )
@@ -1378,7 +1696,7 @@ mod tests {
 
     #[test]
     fn coherent_gpu_uses_dedicated_rooted_path() {
-        let plan = plan_vfio_devices_with(
+        let plan = plan_single_node_with(
             vec![pending_vfio_device("0000:02:00.0", &["0000:02:00.0", "0000:01:00.0"]).unwrap()],
             |bdf| {
                 Ok(if bdf == "0000:02:00.0" {
@@ -1434,7 +1752,7 @@ mod tests {
         assert!(smmu.accel);
         assert_eq!(smmu.oas_bits, None);
 
-        let (topology, gi_node_count) = make_pcie_topology(Vec::new(), &plan.assignments).unwrap();
+        let (topology, gi_node_count) = make_pcie_topology(Vec::new(), &plan, None).unwrap();
         assert_eq!(gi_node_count, OPENVMM_GPU_GI_NODES);
         assert_eq!(topology.root_complexes.len(), 2);
         assert_eq!(
@@ -1449,7 +1767,7 @@ mod tests {
 
     #[test]
     fn coherent_gpus_get_disjoint_gi_node_ranges() {
-        let plan = plan_vfio_devices_with(
+        let plan = plan_single_node_with(
             vec![
                 pending_vfio_device("0000:01:00.0", &["0000:01:00.0"]).unwrap(),
                 pending_vfio_device("0000:02:00.0", &["0000:02:00.0"]).unwrap(),
@@ -1463,7 +1781,7 @@ mod tests {
             },
         )
         .unwrap();
-        let (topology, gi_node_count) = make_pcie_topology(Vec::new(), &plan.assignments).unwrap();
+        let (topology, gi_node_count) = make_pcie_topology(Vec::new(), &plan, None).unwrap();
         assert_eq!(gi_node_count, 2 * OPENVMM_GPU_GI_NODES);
         assert_eq!(topology.root_complexes[1].node, Some(1));
         assert_eq!(topology.root_complexes[2].node, Some(4));
@@ -1479,7 +1797,7 @@ mod tests {
 
     #[test]
     fn coherent_gpu_numa_nodes_are_memoryless() {
-        let numa = make_numa_config(4096, 2);
+        let numa = make_numa_config(4096, 2, None);
         assert_eq!(numa.nodes.len(), 3);
         assert_eq!(numa.nodes[0].memory.as_ref().unwrap().memory_mb, 4096);
         // Unset: OpenVMM backs guest RAM with transparent hugepages.
@@ -1506,7 +1824,7 @@ mod tests {
             full.clone(),
         )
         .unwrap();
-        let plan = plan_vfio_devices(vec![full_device]).unwrap();
+        let plan = plan_single_node(vec![full_device]).unwrap();
         assert_eq!(plan.rc0_port_count, OPENVMM_VFIO_COLDPLUG_PORT_COUNT);
         assert_eq!(
             plan.assignments.last().unwrap().pci_path.to_string(),
@@ -1522,13 +1840,13 @@ mod tests {
             overfull,
         )
         .unwrap();
-        assert!(plan_vfio_devices(vec![overfull_device]).is_err());
+        assert!(plan_single_node(vec![overfull_device]).is_err());
         assert!(pending_vfio_device("0000:02:00.0", &["0000:01:00.0"]).is_err());
     }
 
     #[test]
     fn vfio_assignments_deduplicate_across_handles() {
-        let plan = plan_vfio_devices(vec![
+        let plan = plan_single_node(vec![
             pending_vfio_device(
                 "0000:03:00.0",
                 &["", "0000:03:00.0", "0000:02:00.0", "0000:03:00.0"],
@@ -1563,7 +1881,7 @@ mod tests {
             full,
         )
         .unwrap();
-        let plan = plan_vfio_devices(vec![device.clone(), device]).unwrap();
+        let plan = plan_single_node(vec![device.clone(), device]).unwrap();
 
         assert_eq!(
             plan.assignments.len(),
@@ -1578,7 +1896,7 @@ mod tests {
 
     #[test]
     fn vfio_group_options_include_every_assigned_bdf() {
-        let plan = plan_vfio_devices(vec![pending_vfio_device(
+        let plan = plan_single_node(vec![pending_vfio_device(
             "0000:03:00.0",
             &["0000:03:00.0", "0000:02:00.0"],
         )
@@ -1596,7 +1914,7 @@ mod tests {
 
     #[test]
     fn empty_vfio_plan_is_valid() {
-        let plan = plan_vfio_devices(Vec::new()).unwrap();
+        let plan = plan_single_node(Vec::new()).unwrap();
         assert!(plan.assignments.is_empty());
         assert!(plan.devices.is_empty());
     }
@@ -1671,12 +1989,146 @@ mod tests {
 
     #[test]
     fn pcie_root_complex_uses_size_only_mmio_windows() {
-        let root = make_pcie_root_complex(Vec::new());
+        let root = make_pcie_root_complex(Vec::new(), 127, None);
         assert_eq!(root.low_mmio_base, None);
         assert_eq!(root.low_mmio, 640 * 1024 * 1024);
         assert_eq!(root.high_mmio_base, None);
         assert_eq!(root.high_mmio, 4 << 40);
         assert!(!root.preserve_bars);
+    }
+
+    fn two_node_topology() -> GuestNumaTopology {
+        let node = |host_node: u32, vcpus: std::ops::Range<u32>| numa::GuestNumaNode {
+            host_nodes: vec![host_node],
+            host_cpus: Vec::new(),
+            memory_host_node: Some(host_node),
+            vcpus: vcpus.collect(),
+            memory_mb: 2048,
+        };
+        GuestNumaTopology {
+            nodes: vec![node(0, 0..2), node(1, 2..4)],
+            distances: vec![(0, 1, 21), (1, 0, 21)],
+        }
+    }
+
+    fn two_node_placement() -> VfioNumaPlacement {
+        let host_nodes = HashMap::from([
+            ("0000:01:00.0".to_string(), 0),
+            ("0000:81:00.0".to_string(), 1),
+            ("0000:82:00.0".to_string(), 1),
+        ]);
+        VfioNumaPlacement::new(Some(&two_node_topology()), &host_nodes)
+    }
+
+    #[test]
+    fn vfio_devices_of_other_numa_nodes_get_their_own_root_complex() {
+        let plan = plan_vfio_devices(
+            vec![
+                pending_vfio_device("0000:01:00.0", &["0000:01:00.0"]).unwrap(),
+                pending_vfio_device("0000:81:00.0", &["0000:81:00.0"]).unwrap(),
+                pending_vfio_device("0000:82:00.0", &["0000:82:00.0"]).unwrap(),
+            ],
+            &two_node_placement(),
+        )
+        .unwrap();
+
+        // Node 0 stays on rc0; node 1's two devices take buses 120..=127.
+        assert!(matches!(
+            plan.assignments[0].location,
+            VfioPcieLocation::Rc0 { index: 0 }
+        ));
+        assert_eq!(plan.assignments[1].pci_path.to_string(), "78/00/00");
+        assert_eq!(plan.assignments[2].pci_path.to_string(), "78/01/00");
+        assert_eq!(plan.assignments[2].port_name, "numa1vfio1");
+        assert_eq!(plan.rc0_end_bus, 119);
+
+        let (topology, gi_node_count) = make_pcie_topology(Vec::new(), &plan, Some(0)).unwrap();
+        assert_eq!(gi_node_count, 0);
+        let [rc0, rc1] = topology.root_complexes.as_slice() else {
+            panic!("expected two root complexes");
+        };
+        assert_eq!(rc0.end_bus, 119);
+        assert_eq!(rc0.node, Some(0));
+        assert_eq!(rc0.root_ports.len(), 0);
+        assert_eq!(rc1.name, "numarc1");
+        assert_eq!((rc1.start_bus, rc1.end_bus), (120, 127));
+        assert_eq!(rc1.node, Some(1));
+        assert_eq!(rc1.low_mmio, 2 * OPENVMM_NUMA_RC_LOW_MMIO_PER_PORT);
+        assert_eq!(rc1.root_ports.len(), 2);
+        assert_eq!(rc1.root_ports[1].devfn, Some(1 << 3));
+    }
+
+    #[test]
+    fn single_node_topologies_keep_the_rc0_layout() {
+        let mut topology = two_node_topology();
+        topology.nodes.truncate(1);
+        let host_nodes = HashMap::from([("0000:81:00.0".to_string(), 1)]);
+        let placement = VfioNumaPlacement::new(Some(&topology), &host_nodes);
+        assert!(placement.guest_nodes.is_empty());
+
+        let plan = plan_vfio_devices(
+            vec![pending_vfio_device("0000:81:00.0", &["0000:81:00.0"]).unwrap()],
+            &placement,
+        )
+        .unwrap();
+        assert_eq!(plan.rc0_end_bus, 127);
+        assert!(matches!(
+            plan.assignments[0].location,
+            VfioPcieLocation::Rc0 { .. }
+        ));
+    }
+
+    #[test]
+    fn numa_root_complexes_must_leave_buses_to_rc0() {
+        let mut ports = BTreeMap::new();
+        ports.insert(1, 40);
+        assert_eq!(plan_numa_root_buses(&ports).unwrap().1, 79);
+        ports.insert(2, 15);
+        assert!(plan_numa_root_buses(&ports).is_err());
+    }
+
+    #[test]
+    fn numa_config_binds_memory_and_vcpus_of_each_node() {
+        let numa = make_numa_config(4096, 3, Some(&two_node_topology()));
+
+        assert_eq!(numa.nodes.len(), 5);
+        let memory = numa.nodes[1].memory.as_ref().unwrap();
+        assert_eq!(memory.memory_mb, 2048);
+        assert_eq!(memory.host_numa_node, Some(1));
+        assert_eq!(numa.nodes[1].vps.as_ref().unwrap().vp_index, [2, 3]);
+        // The Generic Initiator nodes follow the memory nodes.
+        assert!(numa.nodes[2].memory.is_none());
+        assert!(numa.nodes[2].vps.as_ref().unwrap().vp_index.is_empty());
+        assert_eq!(numa.distances.len(), 2);
+        assert_eq!(
+            (
+                numa.distances[0].src,
+                numa.distances[0].dst,
+                numa.distances[0].distance
+            ),
+            (0, 1, 21)
+        );
+    }
+
+    #[test]
+    fn coherent_gpu_gi_nodes_follow_the_memory_nodes() {
+        let placement = VfioNumaPlacement::new(Some(&two_node_topology()), &HashMap::new());
+        let plan = plan_vfio_devices_with(
+            vec![pending_vfio_device("0000:01:00.0", &["0000:01:00.0"]).unwrap()],
+            &placement,
+            |_| {
+                Ok(Some(CoherentBar {
+                    index: 2,
+                    hpa: 0x4400_0000_0000,
+                    size: 0x2e_41f0_0000,
+                }))
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            plan.assignments[0].location,
+            VfioPcieLocation::Dedicated { node: 2, .. }
+        ));
     }
 
     #[test]
@@ -1687,7 +2139,7 @@ mod tests {
 
     #[test]
     fn coherent_gpus_shrink_the_rc0_vfio_pool() {
-        let plan = plan_vfio_devices_with(
+        let plan = plan_single_node_with(
             vec![pending_vfio_device("0000:02:00.0", &["0000:02:00.0"]).unwrap()],
             |_| {
                 Ok(Some(CoherentBar {
@@ -1703,7 +2155,7 @@ mod tests {
             OPENVMM_VFIO_COLDPLUG_PORT_COUNT_WITH_COHERENT_GPU
         );
         assert_eq!(
-            plan_vfio_devices(Vec::new()).unwrap().rc0_port_count,
+            plan_single_node(Vec::new()).unwrap().rc0_port_count,
             OPENVMM_VFIO_COLDPLUG_PORT_COUNT
         );
     }
