@@ -192,7 +192,7 @@ block_device_cache_direct = false
 # the VM.
 #
 # Default false
-reclaim_guest_freed_memory = false
+reclaim_guest_freed_memory = true
 
 # Enable huge pages for VM RAM, default false
 # Enabling this will result in the VM memory

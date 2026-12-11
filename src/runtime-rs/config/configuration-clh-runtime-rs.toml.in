@@ -189,7 +189,7 @@ default_bridges = @DEFBRIDGES@
 # the VM.
 #
 # Default false
-reclaim_guest_freed_memory = false
+reclaim_guest_freed_memory = true
 
 # Block device driver to be used by the hypervisor when a container's storage
 # is backed by a block device or a file. This driver facilitates attaching the
