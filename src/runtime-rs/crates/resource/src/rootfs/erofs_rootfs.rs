@@ -28,7 +28,7 @@ use hypervisor::{
     virtio_blk_modern::BlockSourceFormat,
     BlockConfigModern, BlockDeviceAio,
 };
-use kata_sys_util::fs::reflink_copy;
+use kata_sys_util::fs::reflink_copy_0600;
 use kata_types::mount::Mount;
 use kata_types::{
     gpt_disk::{
@@ -41,9 +41,10 @@ use kata_types::{
 use oci_spec::runtime as oci;
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use tempfile::NamedTempFile;
 use tokio::sync::RwLock;
 
 /// EROFS rootfs type identifier
@@ -220,10 +221,27 @@ fn create_vmdk_config(erofs_paths: &[String]) -> Result<VmdkConfig> {
 /// layouts, which the hypervisor serializes itself, snapshot artifacts must be
 /// self-contained on disk.
 fn write_snapshot_vmdk_descriptor(descriptor: &Path, vmdk: &VmdkConfig) -> Result<()> {
+    if descriptor.components().any(|c| c == Component::ParentDir) {
+        return Err(anyhow!("Invalid input: {}", descriptor.display()));
+    }
     let contents = validate_vmdk_layout(vmdk)?
         .render_descriptor_with(|extent| Ok(extent.path_on_host.clone()))?;
-    fs::write(descriptor, contents)
-        .with_context(|| format!("write snapshot VMDK descriptor {}", descriptor.display()))
+    let parent = descriptor
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // NamedTempFile is created 0600, so the descriptor is never readable by others.
+    let mut file = NamedTempFile::new_in(parent).with_context(|| {
+        format!(
+            "failed to create temp VMDK file for {}",
+            descriptor.display()
+        )
+    })?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("write snapshot VMDK descriptor {}", descriptor.display()))?;
+    file.persist(descriptor)
+        .with_context(|| format!("failed to publish VMDK {}", descriptor.display()))?;
+    Ok(())
 }
 
 /// Generate a GPT-partitioned VMDK layout for per-partition storage creation.
@@ -315,10 +333,14 @@ fn create_gpt_vmdk_config(
             let gap_sectors = part.start_lba - gap_start_lba;
             let pad_path = metadata_dir.join(format!("pad-{}.img", idx));
 
-            generate_padding_file(&pad_path, gap_sectors).context(format!(
+            let padding = NamedTempFile::new_in(metadata_dir)?;
+            generate_padding_file(padding.path(), gap_sectors).context(format!(
                 "failed to generate padding file: {}",
                 pad_path.display()
             ))?;
+            padding.persist(&pad_path).with_context(|| {
+                format!("failed to publish padding file: {}", pad_path.display())
+            })?;
 
             vmdk.push_extent(&pad_path.display().to_string(), gap_sectors, 0);
             pad_paths.push(pad_path);
@@ -988,16 +1010,13 @@ impl ErofsMultiLayerRootfs {
                 source.display()
             ));
         }
-        reflink_copy(source, destination).with_context(|| {
+        reflink_copy_0600(source, destination).with_context(|| {
             format!(
                 "copy snapshot file {} to {}",
                 source.display(),
                 destination.display()
             )
         })?;
-        let mut permissions = fs::metadata(destination)?.permissions();
-        permissions.set_mode(0o600);
-        fs::set_permissions(destination, permissions)?;
         Ok(())
     }
 
@@ -1125,10 +1144,6 @@ impl ErofsMultiLayerRootfs {
             )?;
             write_snapshot_vmdk_descriptor(&descriptor, &vmdk)?;
             Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
-            fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600))?;
-            for pad_path in &pad_paths {
-                fs::set_permissions(pad_path, fs::Permissions::from_mode(0o600))?;
-            }
             files.extend(pad_paths);
             files.push(descriptor.clone());
             descriptor
@@ -1140,7 +1155,6 @@ impl ErofsMultiLayerRootfs {
                 .collect::<Vec<_>>();
             write_snapshot_vmdk_descriptor(&descriptor, &create_vmdk_config(&paths)?)?;
             Self::relativize_snapshot_descriptor(&descriptor, &directory)?;
-            fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600))?;
             files.push(descriptor.clone());
             descriptor
         } else {
@@ -1308,6 +1322,7 @@ mod tests {
     use super::{is_erofs_multi_layer, EROFS_ROOTFS_TYPE, RW_LAYER_ROOTFS_TYPE};
     use kata_types::gpt_disk::PartitionLayout;
     use kata_types::mount::Mount;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn mount(fs_type: &str, options: &[&str]) -> Mount {
@@ -1454,6 +1469,71 @@ mod tests {
         assert_eq!(fs::read_to_string(descriptor).unwrap(), contents);
     }
 
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn snapshot_vmdk_descriptor_is_private_on_creation_and_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let descriptor = directory.path().join("rootfs.vmdk");
+        let extent = directory.path().join("layer.erofs");
+        fs::write(&extent, vec![0; 4096]).unwrap();
+        let vmdk = create_vmdk_config(&[extent.display().to_string()]).unwrap();
+        // A stale world-readable descriptor must be replaced, not reused.
+        fs::write(&descriptor, b"stale descriptor").unwrap();
+        fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o644)).unwrap();
+        for _ in 0..2 {
+            write_snapshot_vmdk_descriptor(&descriptor, &vmdk).unwrap();
+            assert_eq!(mode(&descriptor), 0o600);
+            assert!(fs::read_to_string(&descriptor)
+                .unwrap()
+                .starts_with("# Disk DescriptorFile\n"));
+        }
+        // No temp files are left behind next to the descriptor.
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn gpt_vmdk_retry_after_failed_padding_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let padding = directory.path().join("pad-0.img");
+        // Publishing over a directory fails; the temp padding file must not leak.
+        fs::create_dir(&padding).unwrap();
+        let layout = GptDiskLayout {
+            partitions: vec![PartitionLayout {
+                layer: ErofsLayer {
+                    path: "layer.erofs".to_string(),
+                    size_sectors: 8,
+                    snapshot_id: "0".to_string(),
+                },
+                partition_number: 1,
+                start_lba: 4096,
+                end_lba: 4103,
+                name: "layer-0".to_string(),
+            }],
+            total_sectors: 4104,
+            lb_size: 512,
+        };
+        let gpt_files = GptMetadataFiles {
+            head_path: directory.path().join("gpt_meta_head.img"),
+            head_sectors: 2048,
+            pad_paths: Vec::new(),
+        };
+        let error = create_gpt_vmdk_config(&layout, &gpt_files).unwrap_err();
+        assert!(format!("{error:#}").contains("failed to publish padding file"));
+        // The error owns the temp padding file; dropping it must remove that file.
+        drop(error);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        fs::remove_dir(&padding).unwrap();
+        for _ in 0..2 {
+            let (_, pad_paths) = create_gpt_vmdk_config(&layout, &gpt_files).unwrap();
+            assert_eq!(pad_paths, vec![padding.clone()]);
+            assert_eq!(fs::read(&padding).unwrap(), vec![0; 2048 * 512]);
+            assert_eq!(mode(&padding), 0o600);
+        }
+    }
+
     #[test]
     fn snapshot_gpt_vmdk_is_independent_of_live_sources() {
         let live = tempfile::tempdir().unwrap();
@@ -1560,6 +1640,10 @@ mod tests {
 
         live.close().unwrap();
         for path in artifacts.files {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
             assert!(
                 path.is_file(),
                 "missing packaged artifact {}",
@@ -1630,6 +1714,10 @@ mod tests {
 
         live.close().unwrap();
         for path in artifacts.files {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
             assert!(
                 path.is_file(),
                 "missing packaged artifact {}",

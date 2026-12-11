@@ -43,7 +43,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::fd::IntoRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -568,6 +568,8 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
     }
 }
 
+const VMDK_DESCRIPTOR_MODE: u32 = 0o600;
+
 // Write the descriptor text file for a VMDK layout to the specified path
 fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
     let descriptor = validate_vmdk_layout(vmdk)?
@@ -577,12 +579,20 @@ fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o644)
+        .mode(VMDK_DESCRIPTOR_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(descriptor_path)
         .with_context(|| {
             format!(
                 "create VMDK descriptor {} for cloud-hypervisor",
+                descriptor_path.display()
+            )
+        })?;
+    // mode() only applies to a newly created file; also tighten a reused one.
+    file.set_permissions(std::fs::Permissions::from_mode(VMDK_DESCRIPTOR_MODE))
+        .with_context(|| {
+            format!(
+                "set permissions on VMDK descriptor {}",
                 descriptor_path.display()
             )
         })?;
@@ -742,6 +752,26 @@ mod tests {
         let contents = std::fs::read_to_string(&descriptor).unwrap();
         assert!(contents.contains(&format!("RW 1 FLAT \"{}\" 0", first.display())));
         assert!(contents.contains(&format!("RW 2 FLAT \"{}\" 0", second.display())));
+    }
+
+    #[test]
+    fn test_vmdk_descriptor_is_private_on_creation_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let descriptor = dir.path().join("merged_fs.vmdk");
+        let mut vmdk = VmdkConfig::default();
+        vmdk.push_extent(dir.path().join("layer.erofs").to_str().unwrap(), 8, 0);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        write_vmdk_descriptor(&descriptor, &vmdk).unwrap();
+        assert_eq!(mode(&descriptor), 0o600);
+
+        // A descriptor left world-readable by an earlier attempt must not stay so.
+        std::fs::set_permissions(&descriptor, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_vmdk_descriptor(&descriptor, &vmdk).unwrap();
+        assert_eq!(mode(&descriptor), 0o600);
+        assert!(std::fs::read_to_string(&descriptor)
+            .unwrap()
+            .starts_with("# Disk DescriptorFile"));
     }
 
     #[test]
