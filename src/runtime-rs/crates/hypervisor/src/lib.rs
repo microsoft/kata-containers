@@ -26,6 +26,7 @@ pub mod dragonball;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod firecracker;
 mod kernel_param;
+pub mod numa;
 #[cfg(all(
     feature = "openvmm",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -199,6 +200,13 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
     async fn set_guest_memory_block_size(&self, size: u32);
     async fn guest_memory_block_size(&self) -> u32;
     async fn get_passfd_listener_addr(&self) -> Result<(String, u32)>;
+
+    /// The guest NUMA topology of the started VM, for hypervisors that build
+    /// one (`enable_numa`). vCPU placement and the containers' `cpuset.mems`
+    /// follow it.
+    async fn guest_numa_topology(&self) -> Option<numa::GuestNumaTopology> {
+        None
+    }
 
     /// Resolve the in-guest PCIe path for a cold-plugged physical-endpoint VF
     /// by querying QMP (query-pci + device search by QEMU device ID).

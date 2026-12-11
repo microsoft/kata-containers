@@ -188,6 +188,11 @@ pub const KATA_ANNO_CFG_HYPERVISOR_DEFAULT_VCPUS: &str =
 /// A sandbox annotation that specifies the maximum number of vCPUs allocated for the VM by the hypervisor.
 pub const KATA_ANNO_CFG_HYPERVISOR_DEFAULT_MAX_VCPUS: &str =
     "io.katacontainers.config.hypervisor.default_max_vcpus";
+/// A sandbox annotation that maps guest NUMA nodes to host NUMA nodes and enables the guest NUMA
+/// topology: one host NUMA node list per guest NUMA node, separated by spaces (e.g. "0 1" or
+/// "0-1 2-3").
+pub const KATA_ANNO_CFG_HYPERVISOR_NUMA_MAPPING: &str =
+    "io.katacontainers.config.hypervisor.numa_mapping";
 
 // Hypervisor Device related annotations
 /// PCIeRootPort is used to indicate the number of PCIe Root Port devices
@@ -670,6 +675,12 @@ impl Annotation {
                     // Hypervisor CPU related annotations
                     KATA_ANNO_CFG_HYPERVISOR_CPU_FEATURES => {
                         hv.cpu_info.cpu_features = value.to_string();
+                    }
+                    KATA_ANNO_CFG_HYPERVISOR_NUMA_MAPPING => {
+                        hv.numa_info.numa_mapping =
+                            value.split_whitespace().map(str::to_string).collect();
+                        hv.numa_info.enable_numa = true;
+                        hv.numa_info.validate()?;
                     }
                     KATA_ANNO_CFG_HYPERVISOR_DEFAULT_VCPUS => match self.get_value::<f32>(key) {
                         Ok(num_cpus) => {

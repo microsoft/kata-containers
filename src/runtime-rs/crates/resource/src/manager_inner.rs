@@ -1126,10 +1126,10 @@ impl ResourceManagerInner {
         }
 
         // update the linux resources for agent
-        self.agent_linux_resources(linux_resources)
+        self.agent_linux_resources(linux_resources).await
     }
 
-    fn agent_linux_resources(
+    async fn agent_linux_resources(
         &self,
         linux_resources: Option<&LinuxResources>,
     ) -> Result<Option<LinuxResources>> {
@@ -1145,6 +1145,13 @@ impl ResourceManagerInner {
         // error when creating the container. so we choose to clear the cpuset here.
         if let Some(cpu) = &mut resources.cpu_mut() {
             cpu.set_cpus(None);
+
+            // cpuset.mems lists host NUMA nodes; with a guest NUMA topology,
+            // restrict the container to the guest nodes backed by them.
+            if let Some(topology) = self.hypervisor.guest_numa_topology().await {
+                let guest_mems = cpu.mems().as_deref().and_then(|m| topology.guest_mems(m));
+                cpu.set_mems(guest_mems);
+            }
         }
 
         Ok(Some(resources))
