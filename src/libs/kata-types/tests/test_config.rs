@@ -16,10 +16,10 @@ mod tests {
         KATA_ANNO_CFG_HYPERVISOR_GUEST_HOOK_PATH, KATA_ANNO_CFG_HYPERVISOR_INDEP_IO_THREADS,
         KATA_ANNO_CFG_HYPERVISOR_JAILER_PATH, KATA_ANNO_CFG_HYPERVISOR_KERNEL_PATH,
         KATA_ANNO_CFG_HYPERVISOR_MEMORY_PREALLOC, KATA_ANNO_CFG_HYPERVISOR_MEMORY_SLOTS,
-        KATA_ANNO_CFG_HYPERVISOR_PATH, KATA_ANNO_CFG_HYPERVISOR_VHOSTUSER_STORE_PATH,
-        KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_DAEMON, KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_EXTRA_ARGS,
-        KATA_ANNO_CFG_HYPERVISOR_VIRTIO_MEM, KATA_ANNO_CFG_KERNEL_MODULES,
-        KATA_ANNO_CFG_RUNTIME_NAME,
+        KATA_ANNO_CFG_HYPERVISOR_NUMA_MAPPING, KATA_ANNO_CFG_HYPERVISOR_PATH,
+        KATA_ANNO_CFG_HYPERVISOR_VHOSTUSER_STORE_PATH, KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_DAEMON,
+        KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_EXTRA_ARGS, KATA_ANNO_CFG_HYPERVISOR_VIRTIO_MEM,
+        KATA_ANNO_CFG_KERNEL_MODULES, KATA_ANNO_CFG_RUNTIME_NAME,
     };
     use kata_types::config::KataConfig;
     use kata_types::config::{QemuConfig, TomlConfig};
@@ -465,6 +465,32 @@ mod tests {
             "other-container".to_string(),
         );
         let anno = Annotation::new(anno_hash);
+        let mut config = TomlConfig::load(content).unwrap();
+        assert!(anno.update_config_by_annotation(&mut config).is_err());
+    }
+
+    #[test]
+    fn test_numa_mapping_annotation() {
+        let content = include_str!("texture/configuration-anno-0.toml");
+
+        QemuConfig::new().register();
+        let config = TomlConfig::load(content).unwrap();
+        KataConfig::set_active_config(Some(config), "qemu", "agent0");
+
+        let anno = Annotation::new(HashMap::from([(
+            KATA_ANNO_CFG_HYPERVISOR_NUMA_MAPPING.to_string(),
+            "0-1 2".to_string(),
+        )]));
+        let mut config = TomlConfig::load(content).unwrap();
+        anno.update_config_by_annotation(&mut config).unwrap();
+        let hv = config.hypervisor.get("qemu").unwrap();
+        assert!(hv.numa_info.enable_numa);
+        assert_eq!(hv.numa_info.numa_mapping, ["0-1", "2"]);
+
+        let anno = Annotation::new(HashMap::from([(
+            KATA_ANNO_CFG_HYPERVISOR_NUMA_MAPPING.to_string(),
+            "0 x".to_string(),
+        )]));
         let mut config = TomlConfig::load(content).unwrap();
         assert!(anno.update_config_by_annotation(&mut config).is_err());
     }

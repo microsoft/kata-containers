@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use cgroups::manager::is_systemd_cgroup;
 use cgroups::{CgroupPid, FsManager, Manager, SystemdManager};
-use hypervisor::{Hypervisor, VcpuThreadIds};
+use hypervisor::{numa, Hypervisor, VcpuThreadIds};
 use kata_types::cpu::CpuSet;
 use nix::sched::{sched_setaffinity, CpuSet as NixCpuSet};
 use nix::unistd::Pid;
@@ -257,7 +257,10 @@ impl CgroupsResourceInner {
     }
 
     async fn update_sandbox_cgroups(&mut self, hypervisor: &dyn Hypervisor) -> Result<bool> {
-        let needs_thread_ids = self.overhead_cgroup.is_some() || self.enable_vcpus_pinning;
+        let numa_topology = hypervisor.guest_numa_topology().await;
+        let needs_thread_ids = self.overhead_cgroup.is_some()
+            || self.enable_vcpus_pinning
+            || numa_topology.is_some();
 
         let thread_ids = if needs_thread_ids {
             let mut tids = hypervisor
@@ -332,8 +335,14 @@ impl CgroupsResourceInner {
         self.sandbox_cgroup.set(&sandbox_resources).context("set")?;
 
         if let Some(thread_ids) = thread_ids {
-            self.check_vcpus_pinning(thread_ids)
-                .context("check vCPUs pinning")?;
+            match numa_topology.as_ref() {
+                Some(topology) => self
+                    .place_numa_vcpus(thread_ids, topology)
+                    .context("place vCPUs on their NUMA nodes")?,
+                None => self
+                    .check_vcpus_pinning(thread_ids)
+                    .context("check vCPUs pinning")?,
+            }
         }
 
         Ok(true)
@@ -366,6 +375,55 @@ impl CgroupsResourceInner {
                 e
             )
         })
+    }
+
+    /// Keeps each vCPU on the host CPUs of its guest NUMA node, within the
+    /// sandbox cpuset. With `enable_vcpus_pinning`, each vCPU is pinned to a
+    /// single one of those CPUs instead, so the vCPU and cpuset counts need
+    /// not match.
+    fn place_numa_vcpus(
+        &mut self,
+        thread_ids: VcpuThreadIds,
+        topology: &numa::GuestNumaTopology,
+    ) -> Result<()> {
+        let cpuset: Vec<u32> = self.collect_sandbox_cpuset().iter().copied().collect();
+        let affinities = numa::vcpu_affinities(topology, &cpuset, self.enable_vcpus_pinning);
+        let reset_cpus: Vec<u32> = if cpuset.is_empty() {
+            let cpus: HashSet<u32> = affinities
+                .iter()
+                .flat_map(|(_, cpus)| cpus.iter().copied())
+                .collect();
+            let mut cpus: Vec<u32> = cpus.into_iter().collect();
+            cpus.sort_unstable();
+            cpus
+        } else {
+            cpuset.clone()
+        };
+
+        for (vcpu, cpus) in &affinities {
+            let Some(tid) = thread_ids.vcpus.get(vcpu) else {
+                warn!(sl!(), "vCPU placement: no thread for vCPU {}", vcpu);
+                continue;
+            };
+            if let Err(e) = Self::set_thread_affinity(*tid, cpus) {
+                let _ = self.reset_vcpus_pinning(&thread_ids.vcpus, &reset_cpus);
+                return Err(e).context(format!(
+                    "failed to place vCPU {} (thread {}) on CPUs {:?}",
+                    vcpu, tid, cpus
+                ));
+            }
+        }
+
+        self.is_vcpus_pinning_on = !affinities.is_empty();
+        info!(
+            sl!(),
+            "vCPU placement: {} vCPUs on {} guest NUMA nodes (pinned: {}, cpuset: {:?})",
+            affinities.len(),
+            topology.nodes.len(),
+            self.enable_vcpus_pinning,
+            cpuset
+        );
+        Ok(())
     }
 
     fn check_vcpus_pinning(&mut self, thread_ids: VcpuThreadIds) -> Result<()> {

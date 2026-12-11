@@ -25,6 +25,7 @@
 
 use super::{default, ConfigOps, ConfigPlugin, TomlConfig};
 use crate::annotations::KATA_ANNO_CFG_HYPERVISOR_PREFIX;
+use crate::cpu::NumaNodeSet;
 use crate::{resolve_path, sl, validate_path};
 use lazy_static::lazy_static;
 use regex::RegexSet;
@@ -32,6 +33,7 @@ use serde_enum_str::{Deserialize_enum_str, Serialize_enum_str};
 use std::collections::HashMap;
 use std::io::{self, Result};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 mod dragonball;
@@ -732,6 +734,63 @@ impl CpuInfo {
                 "The default_vcpus({}) is greater than default_maxvcpus({})",
                 self.default_vcpus, self.default_maxvcpus,
             )));
+        }
+        Ok(())
+    }
+}
+
+/// Guest NUMA configuration information.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct NumaInfo {
+    /// Exposes the host NUMA topology to the guest: each guest NUMA node maps
+    /// to host NUMA nodes, and its memory and vCPUs are kept on them.
+    ///
+    /// Requires `static_sandbox_resource_mgmt`.
+    #[serde(default)]
+    pub enable_numa: bool,
+
+    /// The host NUMA nodes of each guest NUMA node, as NUMA node lists.
+    ///
+    /// Example: `["0", "1"]` creates two guest NUMA nodes on host nodes 0 and
+    /// 1, `["0-1", "2-3"]` two guest NUMA nodes on host nodes 0-1 and 2-3.
+    /// When empty, each host NUMA node becomes a guest NUMA node, keeping only
+    /// those that hold the sandbox's VFIO devices when they have room for it.
+    #[serde(default)]
+    pub numa_mapping: Vec<String>,
+}
+
+impl NumaInfo {
+    /// Validate the configuration information.
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.numa_mapping {
+            let nodes = NumaNodeSet::from_str(entry).map_err(|e| {
+                std::io::Error::other(format!("Invalid numa_mapping entry {entry:?}: {e}"))
+            })?;
+            if nodes.is_empty() {
+                return Err(std::io::Error::other(
+                    "numa_mapping entries must not be empty",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the configuration information against the runtime
+    /// configuration.
+    pub fn validate_with_runtime(&self, static_sandbox_resource_mgmt: bool) -> Result<()> {
+        if !self.enable_numa {
+            return Ok(());
+        }
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return Err(std::io::Error::other(
+                "enable_numa is only supported on x86_64 and aarch64",
+            ));
+        }
+        if !static_sandbox_resource_mgmt {
+            return Err(std::io::Error::other(
+                "enable_numa requires static_sandbox_resource_mgmt: the guest NUMA topology is \
+                 not compatible with CPU and memory hotplug",
+            ));
         }
         Ok(())
     }
@@ -1771,6 +1830,10 @@ pub struct Hypervisor {
     #[serde(default, flatten)]
     pub cpu_info: CpuInfo,
 
+    /// Guest NUMA configuration information.
+    #[serde(default, flatten)]
+    pub numa_info: NumaInfo,
+
     /// Debug configuration information.
     #[serde(default, flatten)]
     pub debug_info: DebugInfo,
@@ -1948,6 +2011,11 @@ impl ConfigOps for Hypervisor {
                     }
                 }
                 hv.cpu_info.validate()?;
+                hv.numa_info.validate()?;
+                if hypervisor == &conf.runtime.hypervisor_name {
+                    hv.numa_info
+                        .validate_with_runtime(conf.runtime.static_sandbox_resource_mgmt)?;
+                }
                 hv.debug_info.validate()?;
                 hv.device_info.validate()?;
                 hv.machine_info.validate()?;
@@ -1996,6 +2064,24 @@ use crate::config::validate_path_pattern;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numa_info_validation() {
+        let mut numa = NumaInfo {
+            enable_numa: true,
+            numa_mapping: vec!["0-1".to_string(), "2,3".to_string()],
+        };
+        numa.validate().unwrap();
+        numa.validate_with_runtime(true).unwrap();
+        assert!(numa.validate_with_runtime(false).is_err());
+
+        numa.numa_mapping.push("x".to_string());
+        assert!(numa.validate().is_err());
+        numa.numa_mapping = vec![String::new()];
+        assert!(numa.validate().is_err());
+
+        assert!(NumaInfo::default().validate_with_runtime(false).is_ok());
+    }
 
     #[test]
     fn test_register_plugin() {
