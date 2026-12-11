@@ -20,6 +20,7 @@ use super::{
     OPENVMM_HOTPLUG_FIRST_DEVICE, OPENVMM_HOTPLUG_PORT_COUNT, OPENVMM_HOTPLUG_PORT_PREFIX,
 };
 use crate::device::pci_path::{PciPath, PciSlot};
+use crate::numa::GuestNumaTopology;
 
 #[derive(Clone, Debug)]
 pub(crate) struct OpenVmmHotplugPort {
@@ -62,6 +63,8 @@ pub(crate) struct OpenVmmInner {
     pub(crate) free_hotplug_ports: VecDeque<OpenVmmHotplugPort>,
     pub(crate) attached_hotplug_ports: HashMap<String, OpenVmmHotplugPort>,
     pub(crate) guest_memory_block_size_mb: u32,
+    /// The guest NUMA topology of the started VM (`enable_numa`).
+    pub(crate) numa_topology: Option<GuestNumaTopology>,
     pub(crate) vmm_instance: VmmInstance,
 }
 
@@ -89,6 +92,7 @@ impl OpenVmmInner {
             free_hotplug_ports: Self::default_hotplug_ports(),
             attached_hotplug_ports: HashMap::new(),
             guest_memory_block_size_mb: 0,
+            numa_topology: None,
             vmm_instance: VmmInstance::new(exit_notify),
         }
     }

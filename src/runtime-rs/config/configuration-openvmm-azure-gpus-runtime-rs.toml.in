@@ -99,6 +99,20 @@ overhead_vcpus = 1.0
 # unless you know what are you doing.
 default_maxvcpus = @DEFMAXVCPUS@
 
+# Expose the host NUMA topology to the guest. Requires
+# static_sandbox_resource_mgmt. Each guest NUMA node maps to host NUMA nodes:
+# its memory is bound to them, its vCPUs run on their CPUs, and the VFIO devices
+# of those host nodes are placed on it. When numa_mapping is empty, each host
+# NUMA node becomes a guest NUMA node, keeping only those that hold the sandbox's
+# VFIO devices when they have room for it. On by default for the GPU UVM, so that
+# GPU workloads see the NUMA proximity of their GPUs.
+enable_numa = @DEFENABLENUMA_OPENVMM_AZURE_GPUS@
+
+# The host NUMA nodes of each guest NUMA node, e.g. ["0", "1"] or ["0-1", "2-3"].
+# The io.katacontainers.config.hypervisor.numa_mapping annotation sets it per pod,
+# as space-separated node lists, and enables NUMA.
+numa_mapping = []
+
 # Default memory size in MiB for SB/VM.
 # If unspecified then it will be set @DEFMEMSZ@ MiB.
 # Grace-based hosts (GB200): the NVIDIA driver's coherent-memory hot-add needs
@@ -551,6 +565,13 @@ enable_pprof = false
 #   does not yet support sandbox sizing annotations.
 # - When running single containers using a tool like ctr, container sizing information will be available.
 static_sandbox_resource_mgmt = @DEFSTATICRESOURCEMGMT_OPENVMM_AZURE@
+
+# Pin each vCPU thread to a single host CPU of the sandbox cpuset. With
+# enable_numa, each vCPU gets a CPU of its guest NUMA node's host nodes;
+# otherwise vCPUs are pinned only when their number matches the cpuset size.
+# Full 1:1 pinning needs exclusive CPUs (Kubernetes CPU Manager "static" policy,
+# Guaranteed pods with integer CPU requests).
+enable_vcpus_pinning = @DEFENABLEVCPUSPINNING_OPENVMM@
 
 # kubelet_root_dir is the kubelet root directory used to match ConfigMap/Secret
 # volume paths for propagation. Override for distros that use a different path
