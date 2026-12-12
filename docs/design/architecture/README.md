@@ -358,7 +358,11 @@ remain mounted until sandbox teardown even at zero references. Cleanup errors
 are logged without replacing the original request error, and failed cleanup
 retains bookkeeping, including failed verity removals, for a later attempt.
 A failed final cleanup cannot be reused as healthy storage: acquisition must
-successfully retry cleanup first.
+successfully retry cleanup first. Successful cleanup removes stale container
+references before the target can be reused, and removes empty owned mount
+directories without disturbing borrowed mounts. Failed concurrent layer setup
+uses the same cleanup path, releasing device reservations only after cleanup
+succeeds.
 Per-container exemptions do not bypass these shared-storage checks; disabling
 the global setting restores legacy pmem handling.
 

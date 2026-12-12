@@ -206,7 +206,7 @@ impl Sandbox {
                 .device
                 .cleanup()
                 .with_context(|| format!("pending storage cleanup for {path}"))?;
-            self.storages.remove(&path);
+            self.remove_storage_entry(&path);
         }
         Ok(match self.storages.entry(path) {
             Entry::Occupied(e) => {
@@ -220,6 +220,13 @@ impl Sandbox {
                 state
             }
         })
+    }
+
+    fn remove_storage_entry(&mut self, path: &str) {
+        self.storages.remove(path);
+        for mounts in self.container_mounts.values_mut() {
+            mounts.retain(|mount| mount != path);
+        }
     }
 
     /// Update the storage device associated with a path.
@@ -303,7 +310,7 @@ impl Sandbox {
                         self.storages.get_mut(&path).unwrap().cleanup_failed = true;
                         return Err(error);
                     }
-                    self.storages.remove(&path);
+                    self.remove_storage_entry(&path);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -865,6 +872,40 @@ mod tests {
             ref_count, 2,
             "Invalid refcount, got {ref_count} expected 2."
         );
+    }
+
+    #[tokio::test]
+    async fn replacing_failed_cleanup_drops_stale_container_owners() {
+        struct Device(Arc<AtomicBool>);
+        impl StorageDevice for Device {
+            fn path(&self) -> Option<&str> {
+                None
+            }
+            fn cleanup(&self) -> Result<()> {
+                if self.0.load(Ordering::Acquire) {
+                    return Err(anyhow!("injected cleanup failure"));
+                }
+                Ok(())
+            }
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut sandbox = Sandbox::new(&logger).unwrap();
+        let root = tempdir().unwrap();
+        let key = root.path().to_str().unwrap();
+        let fail = Arc::new(AtomicBool::new(true));
+        sandbox.add_sandbox_storage(key, false).await.unwrap();
+        assert!(sandbox
+            .update_sandbox_storage(key, Arc::new(Device(fail.clone())))
+            .is_ok());
+        sandbox
+            .container_mounts
+            .insert("old".into(), vec![key.into()]);
+        assert!(sandbox.remove_sandbox_storage(key).await.is_err());
+        fail.store(false, Ordering::Release);
+        let fresh = sandbox.add_sandbox_storage(key, false).await.unwrap();
+        assert!(sandbox.container_mounts["old"].is_empty());
+        assert_eq!(fresh.ref_count().await, 1);
+        assert!(sandbox.remove_sandbox_storage(key).await.unwrap());
     }
 
     #[tokio::test]

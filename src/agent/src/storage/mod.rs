@@ -91,7 +91,15 @@ impl StorageDevice for StorageDeviceGeneric {
 
     fn cleanup(&self) -> Result<()> {
         if let Some(cleanup) = &self.mount_cleanup {
-            return cleanup.run();
+            cleanup.run()?;
+            let Some(path) = &cleanup.path else {
+                return Ok(());
+            };
+            // An underlying mount is borrowed, not part of this acquisition.
+            if is_mounted(path)? {
+                return Ok(());
+            }
+            return remove_storage_directory(path);
         }
         let path = match self.path() {
             None => return Ok(()),
@@ -116,27 +124,34 @@ impl StorageDevice for StorageDeviceGeneric {
             return Err(anyhow!("failed to umount mountpoint {}", path));
         }
 
-        let p = Path::new(path);
-        if p.is_dir() {
-            let is_empty = p.read_dir()?.next().is_none();
-            if !is_empty {
-                return Err(anyhow!("directory is not empty when clean up storage"));
-            }
-            // "remove_dir" will fail if the mount point is backed by a read-only filesystem.
-            // This is the case with the device mapper snapshotter, where we mount the block device
-            // directly at the underlying sandbox path which was provided from the base RO kataShared
-            // path from the host.
-            let _ = fs::remove_dir(p);
-        } else if !p.is_file() {
-            // TODO: should we remove the file for bind mount?
-            return Err(anyhow!(
-                "storage path {} is neither directory nor file",
-                path
-            ));
-        }
-
-        Ok(())
+        remove_storage_directory(path)
     }
+}
+
+fn remove_storage_directory(path: &str) -> Result<()> {
+    let p = Path::new(path);
+    if !p.exists() {
+        return Ok(());
+    }
+    if p.is_dir() {
+        let is_empty = p.read_dir()?.next().is_none();
+        if !is_empty {
+            return Err(anyhow!("directory is not empty when clean up storage"));
+        }
+        // "remove_dir" will fail if the mount point is backed by a read-only filesystem.
+        // This is the case with the device mapper snapshotter, where we mount the block device
+        // directly at the underlying sandbox path which was provided from the base RO kataShared
+        // path from the host.
+        let _ = fs::remove_dir(p);
+    } else if !p.is_file() {
+        // TODO: should we remove the file for bind mount?
+        return Err(anyhow!(
+            "storage path {} is neither directory nor file",
+            path
+        ));
+    }
+
+    Ok(())
 }
 
 /// Trait object to handle storage device.
@@ -1398,6 +1413,7 @@ mod tests {
             assert!(!is_mounted(target.join("child").to_str().unwrap()).unwrap());
             assert!(is_mounted(child.to_str().unwrap()).unwrap());
         }
+        fs::create_dir(&target).unwrap();
         nix::mount::mount(
             Some(&source),
             &target,
@@ -1582,6 +1598,41 @@ mod tests {
         nix::mount::umount(&source.join("child")).unwrap();
     }
 
+    #[test]
+    fn owned_mount_cleanup_removes_empty_targets_but_preserves_borrowed_targets() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::owned_mount_cleanup_removes_empty_targets_but_preserves_borrowed_targets",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let root = tempdir().unwrap();
+        let target = root.path().join("target");
+        let storage = Storage {
+            source: "tmpfs".into(),
+            mount_point: target.to_str().unwrap().into(),
+            fstype: "tmpfs".into(),
+            ..Default::default()
+        };
+        let owned = common_storage_handler_with_hardening(&logger, &storage, false).unwrap();
+        let borrowed = common_storage_handler_with_hardening(&logger, &storage, false).unwrap();
+        borrowed.cleanup().unwrap();
+        assert!(is_mounted(target.to_str().unwrap()).unwrap());
+        owned.cleanup().unwrap();
+        assert!(!target.exists());
+        owned.cleanup().unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "underlying data").unwrap();
+        let owned = common_storage_handler_with_hardening(&logger, &storage, false).unwrap();
+        assert!(owned.cleanup().is_err());
+        assert!(!is_mounted(target.to_str().unwrap()).unwrap());
+        assert!(target.join("keep").exists());
+        fs::remove_file(target.join("keep")).unwrap();
+        owned.cleanup().unwrap();
+        assert!(!target.exists());
+    }
+
     #[tokio::test]
     async fn oversized_overlay_options_reach_the_new_mount_api() {
         skip_if_not_root!();
@@ -1593,7 +1644,10 @@ mod tests {
         let logger = slog::Logger::root(slog::Discard, o!());
         let root = tempdir().unwrap();
         let mut lowerdirs = Vec::new();
-        for n in 0..48 {
+        let page_size = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
+            .unwrap()
+            .unwrap() as usize;
+        for n in 0..(page_size / 150 + 2) {
             let path = root.path().join(format!("{n}-{}", "x".repeat(150)));
             fs::create_dir(&path).unwrap();
             lowerdirs.push(path.to_str().unwrap().to_owned());
