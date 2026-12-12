@@ -1671,6 +1671,18 @@ mod tests {
         assert!(root.path().join("dev/dax-alias").exists());
     }
 
+    fn bind_null_device(node: &Path) {
+        File::create(node).unwrap();
+        nix::mount::mount(
+            Some("/dev/null"),
+            node,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn kernel_enforces_recursive_nodev_without_clearing_flags() {
         skip_if_not_root!();
@@ -1701,13 +1713,7 @@ mod tests {
         .unwrap();
         for dir in [root.path(), nested.as_path()] {
             let node = dir.join("null-alias");
-            stat::mknod(
-                &node,
-                SFlag::S_IFCHR,
-                Mode::S_IRUSR | Mode::S_IWUSR,
-                stat::makedev(1, 3),
-            )
-            .unwrap();
+            bind_null_device(&node);
             OpenOptions::new().write(true).open(node).unwrap();
         }
         nix::mount::mount(
@@ -1787,13 +1793,7 @@ mod tests {
         )
         .unwrap();
         let node = dev.join("null");
-        stat::mknod(
-            &node,
-            SFlag::S_IFCHR,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-            stat::makedev(1, 3),
-        )
-        .unwrap();
+        bind_null_device(&node);
         OpenOptions::new().write(true).open(node).unwrap();
         let pts = dev.join("pts");
         create_dir(&pts).unwrap();
@@ -1885,13 +1885,7 @@ mod tests {
         )
         .unwrap();
         let node = root.path().join("null");
-        stat::mknod(
-            &node,
-            SFlag::S_IFCHR,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-            stat::makedev(1, 3),
-        )
-        .unwrap();
+        bind_null_device(&node);
         nix::mount::mount(
             Some(root.path()),
             root.path(),
