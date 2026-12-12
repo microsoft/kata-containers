@@ -173,6 +173,9 @@ container creation, even when global hardening is off. An absent annotation or
 an empty array exempts nothing.
 
 Names match the containerd or CRI-O container-name OCI annotation exactly.
+CRI-O also supplies the workload name through the Kubelet
+`io.kubernetes.container.name` label copied into OCI annotations; this identity
+is recognized when the container-name annotations are absent.
 Unmatched names do not affect other containers; missing identity does not
 grant an exemption. The Pod sandbox cannot be exempted by name. Configure the
 container engine to forward the Pod annotation and container identity.

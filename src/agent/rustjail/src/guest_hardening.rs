@@ -191,6 +191,7 @@ mod tests {
         for name_key in [
             cri_containerd::CONTAINER_NAME_LABEL_KEY,
             crio::CONTAINER_NAME_LABEL_KEY,
+            crio::KUBERNETES_CONTAINER_NAME_LABEL_KEY,
         ] {
             for (value, name, exempt) in [
                 ("[]", "my-container", false),
