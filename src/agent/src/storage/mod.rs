@@ -545,6 +545,7 @@ async fn setup_storages(
         let path = storage.mount_point.clone();
         // Wait before reserving storage so cancellation cannot leave a placeholder.
         let _setup_lock = lock_storage_target(&path).await?;
+        sandbox.lock().await.retry_storage_cleanup(&path)?;
         if hardened {
             if let Some(state) = sandbox.lock().await.storages.get(&path) {
                 let required = storage.driver == kata_types::device::DRIVER_NVDIMM_TYPE;
@@ -1485,6 +1486,91 @@ mod tests {
         );
         detach_recursive_mount(target.to_str().unwrap()).unwrap();
         nix::mount::umount(&child).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pmem_cleanup_tombstone_is_retried_before_mount_reuse_validation() {
+        skip_if_not_root!();
+        if run_in_mount_namespace(
+            "storage::tests::pmem_cleanup_tombstone_is_retried_before_mount_reuse_validation",
+        ) {
+            return;
+        }
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        let root = tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("underlying-file"), "keep").unwrap();
+        let storage = Storage {
+            driver: kata_types::device::DRIVER_NVDIMM_TYPE.into(),
+            source: "/dev/null".into(),
+            mount_point: target.to_str().unwrap().into(),
+            fstype: "tmpfs".into(),
+            options: vec!["ro".into()],
+            ..Default::default()
+        };
+        let mounted = common_storage_handler_with_hardening(
+            &logger,
+            &Storage {
+                source: "tmpfs".into(),
+                fstype: "tmpfs".into(),
+                ..storage.clone()
+            },
+            true,
+        )
+        .unwrap();
+        {
+            let mut state = sandbox.lock().await;
+            // Exercise the NVDIMM handler with tmpfs rather than requiring pmem hardware.
+            let mut event = crate::uevent::Uevent::default();
+            event.subsystem = "block".into();
+            event.devpath = format!("{}/test/block/null", crate::linux_abi::ACPI_DEV_PATH);
+            event.devname = "null".into();
+            state.uevent_map.insert(event.devpath.clone(), event);
+            state
+                .add_sandbox_storage(&storage.mount_point, false)
+                .await
+                .unwrap();
+            assert!(state
+                .update_sandbox_storage(&storage.mount_point, mounted)
+                .is_ok());
+            assert!(state
+                .rollback_sandbox_storage(&storage.mount_point)
+                .await
+                .is_err());
+        }
+        let acquire = || {
+            add_storages_with_hardening(
+                logger.clone(),
+                vec![storage.clone()],
+                &sandbox,
+                None,
+                false,
+                true,
+            )
+        };
+        assert!(acquire()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending storage cleanup"));
+        fs::remove_file(target.join("underlying-file")).unwrap();
+        acquire().await.unwrap();
+        block_handler::validate_reused_pmem_mount(&storage.mount_point).unwrap();
+        acquire().await.unwrap();
+        let mut state = sandbox.lock().await;
+        assert_eq!(state.storages[&storage.mount_point].ref_count().await, 2);
+        state
+            .remove_sandbox_storage(&storage.mount_point)
+            .await
+            .unwrap();
+        state
+            .remove_sandbox_storage(&storage.mount_point)
+            .await
+            .unwrap();
+        assert!(state.storages.is_empty());
+        assert!(!target.exists());
     }
 
     #[tokio::test]

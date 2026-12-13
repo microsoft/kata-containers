@@ -197,17 +197,7 @@ impl Sandbox {
     #[instrument]
     pub async fn add_sandbox_storage(&mut self, path: &str, shared: bool) -> Result<StorageState> {
         let path = crate::storage::storage_target_key(path)?;
-        if self
-            .storages
-            .get(&path)
-            .is_some_and(|state| state.cleanup_failed)
-        {
-            self.storages[&path]
-                .device
-                .cleanup()
-                .with_context(|| format!("pending storage cleanup for {path}"))?;
-            self.remove_storage_entry(&path);
-        }
+        self.retry_storage_cleanup(&path)?;
         Ok(match self.storages.entry(path) {
             Entry::Occupied(e) => {
                 let state = e.get().clone();
@@ -220,6 +210,22 @@ impl Sandbox {
                 state
             }
         })
+    }
+
+    pub fn retry_storage_cleanup(&mut self, path: &str) -> Result<()> {
+        let path = crate::storage::storage_target_key(path)?;
+        if self
+            .storages
+            .get(&path)
+            .is_some_and(|state| state.cleanup_failed)
+        {
+            self.storages[&path]
+                .device
+                .cleanup()
+                .with_context(|| format!("pending storage cleanup for {path}"))?;
+            self.remove_storage_entry(&path);
+        }
+        Ok(())
     }
 
     fn remove_storage_entry(&mut self, path: &str) {
