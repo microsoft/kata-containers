@@ -58,6 +58,7 @@ setup() {
 
 teardown() {
         # Debugging information
+        kubectl describe "pod/${pod_name}"
         echo "expected capability mask:"
         echo "$expected"
         echo "observed: "
