@@ -554,17 +554,6 @@ async fn validate_checkpoint_device_inventory(
     initrd: &str,
 ) -> Result<()> {
     for device in devices {
-        if let DeviceType::BlockModern(block) = device {
-            let block = block.lock().await;
-            if matches!(block.config.source, BlockSourceFormat::Vmdk(_)) {
-                vmdk::validate_source(&block.config, hypervisor_name)?;
-                continue;
-            }
-        }
-        // Keep the existing raw-device policy on the other backends.
-        if hypervisor_name != hypervisor::HYPERVISOR_QEMU {
-            continue;
-        }
         match device {
             DeviceType::Vsock(_)
             | DeviceType::HybridVsock(_)
@@ -572,7 +561,14 @@ async fn validate_checkpoint_device_inventory(
             | DeviceType::Network(_) => {}
             DeviceType::BlockModern(block) => {
                 let block = block.lock().await;
-                if block.config.path_on_host == initrd {
+                if matches!(block.config.source, BlockSourceFormat::Vmdk(_)) {
+                    vmdk::validate_source(&block.config, hypervisor_name)?;
+                    continue;
+                }
+                // Keep the existing raw-device policy on the other backends.
+                if hypervisor_name != hypervisor::HYPERVISOR_QEMU
+                    || block.config.path_on_host == initrd
+                {
                     continue;
                 }
 
@@ -595,6 +591,7 @@ async fn validate_checkpoint_device_inventory(
                     .into());
                 }
             }
+            _ if hypervisor_name != hypervisor::HYPERVISOR_QEMU => {}
             _ => {
                 return Err(CommonError::SandboxOperationUnsupported(format!(
                     "workload checkpoint/restore does not support external device {device}"
@@ -711,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_inventory_accepts_unmaterialized_vmdk_only_on_qemu() {
+    async fn device_inventory_accepts_unmaterialized_vmdk_only_on_clh() {
         let directory = tempfile::tempdir().unwrap();
         let layer = directory.path().join("layer.erofs");
         fs::write(&layer, vec![0x11; 4096]).unwrap();
@@ -733,11 +730,11 @@ mod tests {
         )));
         let devices = [device];
         assert!(!descriptor.exists());
-        validate_checkpoint_device_inventory(&devices, hypervisor::HYPERVISOR_QEMU, "")
+        validate_checkpoint_device_inventory(&devices, hypervisor::HYPERVISOR_NAME_CH, "")
             .await
             .unwrap();
         for hypervisor in [
-            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_QEMU,
             hypervisor::HYPERVISOR_DRAGONBALL,
         ] {
             assert!(

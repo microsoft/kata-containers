@@ -91,10 +91,12 @@ State serialization to disk for sandbox recovery after restart. Stores `state.js
 
 ## Workload checkpoint rootfs contract
 
-QEMU workload checkpoint/restore supports one raw writable rootfs disk and,
-optionally, one read-only raw or structured VMDK lower disk per container.
-VMDK checkpoint/restore is not yet supported by Cloud Hypervisor or Dragonball.
-This does not change ordinary VMDK container startup support.
+Workload checkpoint/restore supports one raw writable rootfs disk and,
+optionally, one read-only lower disk per container. Cloud Hypervisor supports
+raw and structured VMDK lowers. QEMU supports raw lowers only: its VMDK driver
+blocks the VM migration machinery used for checkpoint capture, even for read-only
+disks. Dragonball does not support VMDK checkpoint/restore. These restrictions
+do not change ordinary container startup support.
 
 The writable disk is saved as a sparse artifact. For a VMDK lower, the
 checkpoint records ordered extents and backing identities, and includes the
@@ -174,6 +176,13 @@ block indices. Guest boot-image disks are excluded. Missing, duplicate, or
 unexpected disk associations cause restore to fail before the private
 snapshot configuration is rewritten. Older CLH workload checkpoints without
 this metadata must be recreated; there is no positional fallback.
+
+For a VMDK restore, the shared rootfs code resolves the immutable layers and
+restores generated helper files, then reconstructs the structured extent
+layout. CLH materializes the VMDK descriptor at its private restore path
+before invoking native VM restore. The saved disk configuration must identify
+a read-only flat VMDK with backing files enabled. Native disk IDs, ordering,
+and other saved device properties are preserved while host paths are rebound.
 
 ## Build from Source and Install
 

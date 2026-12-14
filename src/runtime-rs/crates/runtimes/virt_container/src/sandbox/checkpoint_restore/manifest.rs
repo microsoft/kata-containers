@@ -139,11 +139,8 @@ impl CheckpointManifest {
             )
             .into());
         }
-        if has_vmdk && self.hypervisor != hypervisor::HYPERVISOR_QEMU {
-            return Err(CommonError::SandboxOperationUnsupported(
-                "VMDK checkpoint/restore is currently supported only by QEMU".into(),
-            )
-            .into());
+        if has_vmdk {
+            super::artifacts::vmdk::validate_hypervisor(&self.hypervisor)?;
         }
         Ok(())
     }
@@ -264,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn vmdk_manifest_requires_new_format_and_qemu_but_raw_legacy_still_works() {
+    fn vmdk_manifest_requires_new_format_and_clh_but_raw_legacy_still_works() {
         let mut checkpoint = manifest(1, 128);
         checkpoint.format_version = LEGACY_CHECKPOINT_FORMAT_VERSION;
         checkpoint.rootfs.push(CheckpointRootfs {
@@ -278,9 +275,10 @@ mod tests {
         });
         assert!(checkpoint.validate_format().is_err());
         checkpoint.format_version = WORKLOAD_CHECKPOINT_FORMAT_VERSION;
+        checkpoint.hypervisor = hypervisor::HYPERVISOR_NAME_CH.into();
         checkpoint.validate_format().unwrap();
         for hypervisor in [
-            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_QEMU,
             hypervisor::HYPERVISOR_DRAGONBALL,
         ] {
             checkpoint.hypervisor = hypervisor.into();

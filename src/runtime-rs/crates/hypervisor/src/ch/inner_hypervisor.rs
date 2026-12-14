@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{disk_map::DiskMap, inner::CloudHypervisorInner};
+use super::{disk_map::DiskMap, inner::CloudHypervisorInner, inner_device::write_vmdk_descriptor};
 use crate::ch::utils::get_api_socket_path;
 use crate::ch::utils::get_vsock_path;
 use crate::kernel_param::KernelParams;
@@ -434,10 +434,7 @@ impl CloudHypervisorInner {
                 crate::DeviceType::Network(network) => networks.push(network),
                 crate::DeviceType::BlockModern(block) => {
                     let block = block.lock().await;
-                    blocks.push((
-                        block.device_id.clone(),
-                        PathBuf::from(&block.config.path_on_host),
-                    ));
+                    blocks.push((block.device_id.clone(), block.config.clone()));
                 }
                 other => {
                     return Err(anyhow!(
@@ -468,8 +465,16 @@ impl CloudHypervisorInner {
         }
 
         let boot_image = Path::new(&self.config.boot_info.image);
-        let restored_ids =
-            DiskMap::load(state_dir)?.rebind(&mut config, boot_image, &blocks, &self.device_ids)?;
+        let block_paths = blocks
+            .iter()
+            .map(|(id, config)| (id.clone(), PathBuf::from(&config.path_on_host)))
+            .collect::<Vec<_>>();
+        let restored_ids = DiskMap::load(state_dir)?.rebind(
+            &mut config,
+            boot_image,
+            &block_paths,
+            &self.device_ids,
+        )?;
 
         if let Some(vsock) = config.vsock.as_mut() {
             vsock.socket = PathBuf::from(get_vsock_path(&self.id)?);
@@ -491,8 +496,53 @@ impl CloudHypervisorInner {
                 }
             }
         }
+        Self::prepare_restore_block_sources(&config, &blocks, &restored_ids)?;
         Self::write_json_file(&config_path, &serde_json::to_value(config)?)?;
         self.device_ids.extend(restored_ids);
+        Ok(())
+    }
+
+    fn prepare_restore_block_sources(
+        snapshot: &VmConfig,
+        blocks: &[(String, crate::BlockConfigModern)],
+        device_ids: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut descriptors = Vec::new();
+        for (id, config) in blocks {
+            if let crate::BlockSourceFormat::Vmdk(layout) = &config.source {
+                let native_id = device_ids.get(id).with_context(|| {
+                    format!("restored VMDK {id} has no native disk association")
+                })?;
+                let disk = snapshot
+                    .disks
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|disk| disk.id.as_ref() == Some(native_id))
+                    .with_context(|| format!("restored VMDK {id} has no snapshot disk"))?;
+                if !config.is_readonly
+                    || !disk.readonly
+                    || disk.image_type != ch_config::ImageType::FlatVmdk
+                    || !disk.backing_files
+                {
+                    return Err(anyhow!(
+                        "restored VMDK {id} does not match the readonly native VMDK configuration"
+                    ));
+                }
+                if !Path::new(&config.path_on_host).is_absolute() {
+                    return Err(anyhow!(
+                        "restored VMDK {id} descriptor path is not absolute"
+                    ));
+                }
+                kata_types::vmdk::validate_vmdk_layout(layout)?;
+                descriptors.push((Path::new(&config.path_on_host), layout));
+            }
+        }
+        // Materialize only after every requested VMDK has a matching native disk.
+        for (path, layout) in descriptors {
+            write_vmdk_descriptor(path, layout)
+                .with_context(|| format!("prepare restored VMDK descriptor {}", path.display()))?;
+        }
         Ok(())
     }
 
@@ -1498,6 +1548,181 @@ mod tests {
         expected["disks"][2]["path"] = serde_json::json!(state.path().join("new-a.raw"));
         assert_eq!(actual, expected);
         assert_eq!(ch.device_ids, ids);
+    }
+
+    fn vmdk_restore_fixture(
+        state: &Path,
+    ) -> (CloudHypervisorInner, VmConfig, kata_types::vmdk::VmdkConfig) {
+        let boot = state.join("boot.img");
+        let config = snapshot_config(
+            &boot,
+            vec![
+                ch_config::DiskConfig {
+                    id: Some("native-lower".into()),
+                    path: Some(PathBuf::from("/source/old.vmdk")),
+                    readonly: true,
+                    backing_files: true,
+                    image_type: ch_config::ImageType::FlatVmdk,
+                    serial: Some("saved-lower-serial".into()),
+                    ..Default::default()
+                },
+                ch_config::DiskConfig {
+                    id: Some("native-upper".into()),
+                    path: Some(PathBuf::from("/source/old-upper.raw")),
+                    ..Default::default()
+                },
+            ],
+        );
+        fs::write(
+            state.join(CLH_TEMPLATE_CONFIG_FILE),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        DiskMap::capture(
+            &config,
+            &boot,
+            &HashMap::from([
+                ("kata-upper".into(), "native-upper".into()),
+                ("kata-lower".into(), "native-lower".into()),
+            ]),
+        )
+        .unwrap()
+        .write(state)
+        .unwrap();
+        let helper = state.join("private-gpt.raw");
+        let layer = state.join("resolved-layer.erofs");
+        fs::write(&helper, vec![0x11; 512]).unwrap();
+        fs::write(&layer, vec![0x22; 1024]).unwrap();
+        let mut layout = kata_types::vmdk::VmdkConfig::default();
+        layout.push_extent(helper.to_str().unwrap(), 1, 0);
+        layout.push_extent(layer.to_str().unwrap(), 1, 1);
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.boot_info.image = boot.to_str().unwrap().into();
+        push_restore_block(&mut ch, "kata-upper", 1, &state.join("upper.raw"));
+        ch.pending_devices
+            .push(DeviceType::BlockModern(Arc::new(Mutex::new(
+                BlockDeviceModern {
+                    device_id: "kata-lower".into(),
+                    config: BlockConfigModern {
+                        path_on_host: state.join("lower.vmdk").to_str().unwrap().into(),
+                        source: crate::BlockSourceFormat::Vmdk(layout.clone()),
+                        is_readonly: true,
+                        index: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ))));
+        (ch, config, layout)
+    }
+
+    #[actix_rt::test]
+    async fn restore_materializes_vmdk_at_the_matched_native_disk_path() {
+        let state = Builder::new().prefix("clh-vmdk-restore").tempdir().unwrap();
+        let (mut ch, config, layout) = vmdk_restore_fixture(state.path());
+        let descriptor_path = state.path().join("lower.vmdk");
+        assert!(!descriptor_path.exists());
+        ch.prepare_restore_state(state.path(), &[]).await.unwrap();
+
+        let descriptor = fs::read_to_string(&descriptor_path).unwrap();
+        assert_eq!(
+            descriptor,
+            kata_types::vmdk::validate_vmdk_layout(&layout)
+                .unwrap()
+                .render_descriptor_with(|extent| Ok(extent.path_on_host.clone()))
+                .unwrap()
+        );
+        assert!(descriptor.contains(" 1\n")); // The layer's nonzero source offset is retained.
+        let actual: Value =
+            serde_json::from_slice(&fs::read(state.path().join(CLH_TEMPLATE_CONFIG_FILE)).unwrap())
+                .unwrap();
+        let mut expected = serde_json::to_value(config).unwrap();
+        expected["disks"][1]["path"] = serde_json::json!(descriptor_path);
+        expected["disks"][2]["path"] = serde_json::json!(state.path().join("upper.raw"));
+        assert_eq!(actual, expected);
+        assert_eq!(ch.device_ids["kata-lower"], "native-lower");
+        assert_eq!(ch.device_ids["kata-upper"], "native-upper");
+
+        // A subsequent checkpoint retains the native identities and can rematerialize its descriptor.
+        let config: VmConfig = serde_json::from_value(actual).unwrap();
+        let next = state.path().join("next");
+        fs::create_dir(&next).unwrap();
+        DiskMap::capture(
+            &config,
+            Path::new(&ch.config.boot_info.image),
+            &ch.device_ids,
+        )
+        .unwrap()
+        .write(&next)
+        .unwrap();
+        fs::copy(
+            state.path().join(CLH_TEMPLATE_CONFIG_FILE),
+            next.join(CLH_TEMPLATE_CONFIG_FILE),
+        )
+        .unwrap();
+        fs::remove_file(&descriptor_path).unwrap();
+        ch.device_ids.clear();
+        push_restore_block(&mut ch, "kata-upper", 1, &state.path().join("upper.raw"));
+        ch.pending_devices
+            .push(DeviceType::BlockModern(Arc::new(Mutex::new(
+                BlockDeviceModern {
+                    device_id: "kata-lower".into(),
+                    config: BlockConfigModern {
+                        path_on_host: descriptor_path.to_str().unwrap().into(),
+                        source: crate::BlockSourceFormat::Vmdk(layout),
+                        is_readonly: true,
+                        index: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ))));
+        ch.prepare_restore_state(&next, &[]).await.unwrap();
+        assert_eq!(fs::read_to_string(&descriptor_path).unwrap(), descriptor);
+        assert_eq!(ch.device_ids["kata-lower"], "native-lower");
+    }
+
+    #[actix_rt::test]
+    async fn invalid_vmdk_restore_does_not_publish_config_or_device_ids() {
+        for case in 0..7 {
+            let state = Builder::new().prefix("clh-invalid-vmdk").tempdir().unwrap();
+            let (mut ch, mut config, _) = vmdk_restore_fixture(state.path());
+            let descriptor_path = state.path().join("lower.vmdk");
+            let victim = state.path().join("unrelated");
+            fs::write(&victim, b"preserve").unwrap();
+            match case {
+                0 => config.disks.as_mut().unwrap()[1].image_type = ch_config::ImageType::Raw,
+                1 => config.disks.as_mut().unwrap()[1].backing_files = false,
+                2 => config.disks.as_mut().unwrap()[1].readonly = false,
+                3 | 4 => {
+                    let DeviceType::BlockModern(block) = ch.pending_devices.last().unwrap() else {
+                        panic!("expected the lower block");
+                    };
+                    let mut block = block.lock().await;
+                    if case == 3 {
+                        block.config.is_readonly = false;
+                    } else {
+                        block.config.source = crate::BlockSourceFormat::Vmdk(Default::default());
+                    }
+                }
+                5 => std::os::unix::fs::symlink(&victim, &descriptor_path).unwrap(),
+                _ => config.disks.as_mut().unwrap()[1].id = Some("unknown-native".into()),
+            }
+            let original = serde_json::to_vec(&config).unwrap();
+            let path = state.path().join(CLH_TEMPLATE_CONFIG_FILE);
+            fs::write(&path, &original).unwrap();
+            assert!(
+                ch.prepare_restore_state(state.path(), &[]).await.is_err(),
+                "case {}",
+                case
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(ch.device_ids.is_empty());
+            assert_eq!(fs::read(&victim).unwrap(), b"preserve");
+            if case != 5 {
+                assert!(!descriptor_path.exists());
+            }
+        }
     }
 
     #[test]

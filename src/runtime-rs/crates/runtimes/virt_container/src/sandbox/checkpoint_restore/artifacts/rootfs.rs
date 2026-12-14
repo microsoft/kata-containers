@@ -728,7 +728,7 @@ mod tests {
         let source = directory.path().join("source");
         let (lower, helpers, mut identities) = layered_disk(&source);
         assert!(!Path::new(&lower.path_on_host).exists());
-        vmdk::validate_source(&lower, hypervisor::HYPERVISOR_QEMU).unwrap();
+        vmdk::validate_source(&lower, hypervisor::HYPERVISOR_NAME_CH).unwrap();
         let expected = virtual_disk(&lower);
         let writable = source.join("upper.raw");
         fs::write(&writable, vec![0x42; 4096]).unwrap();

@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use common::error::Error as CommonError;
-use hypervisor::{BlockConfigModern, BlockSourceFormat, HYPERVISOR_QEMU, KATA_BLK_DEV_TYPE};
+use hypervisor::{BlockConfigModern, BlockSourceFormat, HYPERVISOR_NAME_CH, KATA_BLK_DEV_TYPE};
 use kata_types::vmdk::{validate_vmdk_layout, VmdkConfig};
 
 use super::super::manifest::{
@@ -44,12 +44,10 @@ pub(in crate::sandbox::checkpoint_restore) fn validate_source(
     let BlockSourceFormat::Vmdk(vmdk) = &config.source else {
         return Ok(());
     };
-    if hypervisor != HYPERVISOR_QEMU
-        || !config.is_readonly
-        || config.driver_option != KATA_BLK_DEV_TYPE
-    {
+    validate_hypervisor(hypervisor)?;
+    if !config.is_readonly || config.driver_option != KATA_BLK_DEV_TYPE {
         return Err(CommonError::SandboxOperationUnsupported(
-            "VMDK checkpoint/restore requires a readonly QEMU virtio-blk rootfs lower".into(),
+            "VMDK checkpoint/restore requires a readonly virtio-blk rootfs lower".into(),
         )
         .into());
     }
@@ -57,6 +55,21 @@ pub(in crate::sandbox::checkpoint_restore) fn validate_source(
         return Err(invalid("VMDK descriptor path must be absolute"));
     }
     validate_backings(vmdk)
+}
+
+pub(in crate::sandbox::checkpoint_restore) fn validate_hypervisor(hypervisor: &str) -> Result<()> {
+    match hypervisor {
+        HYPERVISOR_NAME_CH => Ok(()),
+        hypervisor::HYPERVISOR_QEMU => Err(CommonError::SandboxOperationUnsupported(
+            "QEMU VMDK checkpoint/restore is unsupported: the VMDK driver blocks VM migration"
+                .into(),
+        )
+        .into()),
+        other => Err(CommonError::SandboxOperationUnsupported(format!(
+            "VMDK checkpoint/restore is unsupported by hypervisor {other}"
+        ))
+        .into()),
+    }
 }
 
 fn validate_backings(vmdk: &VmdkConfig) -> Result<()> {
@@ -296,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn source_validation_is_qemu_readonly_and_extent_aware() {
+    fn source_validation_is_clh_readonly_and_extent_aware() {
         let root = tempfile::tempdir().unwrap();
         let (layout, _, _) = fixture(root.path());
         let mut config = BlockConfigModern {
@@ -306,23 +319,23 @@ mod tests {
             driver_option: KATA_BLK_DEV_TYPE.into(),
             ..Default::default()
         };
-        validate_source(&config, HYPERVISOR_QEMU).unwrap();
+        validate_source(&config, HYPERVISOR_NAME_CH).unwrap();
         let descriptor = std::mem::replace(&mut config.path_on_host, "relative.vmdk".into());
-        assert!(validate_source(&config, HYPERVISOR_QEMU).is_err());
+        assert!(validate_source(&config, HYPERVISOR_NAME_CH).is_err());
         config.path_on_host = descriptor;
         for hypervisor in [
-            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_QEMU,
             hypervisor::HYPERVISOR_DRAGONBALL,
         ] {
             assert!(validate_source(&config, hypervisor).is_err());
         }
         config.is_readonly = false;
-        assert!(validate_source(&config, HYPERVISOR_QEMU).is_err());
+        assert!(validate_source(&config, HYPERVISOR_NAME_CH).is_err());
         config.is_readonly = true;
         if let BlockSourceFormat::Vmdk(layout) = &mut config.source {
             layout.extents[1].sectors = 3;
         }
-        assert!(validate_source(&config, HYPERVISOR_QEMU).is_err());
+        assert!(validate_source(&config, HYPERVISOR_NAME_CH).is_err());
     }
 
     #[test]
@@ -334,6 +347,14 @@ mod tests {
         fs::create_dir(snapshot.join(WORKLOAD_CHECKPOINT_STORAGE)).unwrap();
         assert!(checkpoint(&config, &[], &layers, &snapshot, 0).is_err());
         assert!(checkpoint(&config, &helpers, &[], &snapshot, 0).is_err());
+    }
+
+    #[test]
+    fn qemu_vmdk_rejection_names_migration_and_does_not_change_raw_support() {
+        let error = validate_hypervisor(hypervisor::HYPERVISOR_QEMU).unwrap_err();
+        assert!(matches!(error.downcast_ref::<CommonError>(),
+            Some(CommonError::SandboxOperationUnsupported(message)) if message.contains("blocks VM migration")));
+        validate_source(&BlockConfigModern::default(), hypervisor::HYPERVISOR_QEMU).unwrap();
     }
 
     #[test]
