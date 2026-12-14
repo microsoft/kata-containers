@@ -41,7 +41,12 @@ cp -a --backup=numbered src/runtime/kata-monitor "${PREFIX}/${DEBUGGING_BINARIES
 cp -a --backup=numbered src/runtime/kata-runtime "${PREFIX}/${DEBUGGING_BINARIES_PATH}"
 chmod +x src/runtime/data/kata-collect-data.sh
 cp -a --backup=numbered src/runtime/data/kata-collect-data.sh "${PREFIX}/${DEBUGGING_BINARIES_PATH}"
-cp -a --backup=numbered "${KATA_CTL_BINARY}" "${PREFIX}/${DEBUGGING_BINARIES_PATH}"
+# Fast debug builds skip kata-ctl by default. Otherwise a missing kata-ctl fails the copy.
+if [[ -f "${KATA_CTL_BINARY}" || ! -f "${KATA_CTL_BINARY}.skipped" ]]; then
+	cp -a --backup=numbered "${KATA_CTL_BINARY}" "${PREFIX}/${DEBUGGING_BINARIES_PATH}"
+else
+	echo "Skipping kata-ctl binary: the package build didn't build it"
+fi
 
 if [[ "${CONF_PODS}" == "yes" ]]; then
 	# ConfPods (OpenVMM SNP) is runtime-rs only
