@@ -1108,11 +1108,16 @@ $(TARGET): $(GENERATED_FILES) $(TARGET_PATH)
 $(TARGET_PATH): $(GENERATED_CODE) $(SOURCES) | show-summary
 	@$(RELEASE_CARGO_PROFILE_ENV) RUSTFLAGS="$(EXTRA_RUSTFLAGS) --deny warnings" cargo build -p runtime-rs --target $(TRIPLE) $(if $(findstring release,$(BUILD_TYPE)),--release) $(EXTRA_RUSTFEATURES)
 
-$(GENERATED_FILES): %: %.in
-	@sed \
+GENERATED_SED_ARGS = \
         $(foreach r,$(GENERATED_REPLACEMENTS),-e 's|@$r@|$($r)|g') \
-        $(foreach v,$(GENERATED_VARS),-e "s|@$v@|$($v)|g") \
-        $< > $@
+        $(foreach v,$(GENERATED_VARS),-e "s|@$v@|$($v)|g")
+
+# Rewrite only on change: a newer config.rs makes Cargo rebuild runtime-rs. With pipefail, a failed sed
+# also takes the rewrite path, so the build still fails on it.
+$(GENERATED_FILES): private override SHELL := bash
+$(GENERATED_FILES): private override .SHELLFLAGS := -o pipefail -c
+$(GENERATED_FILES): %: %.in
+	@sed $(GENERATED_SED_ARGS) $< | cmp -s - $@ || sed $(GENERATED_SED_ARGS) $< > $@
 
 ##TARGET optimize: optimized  build
 optimize: $(SOURCES) | show-summary show-header
