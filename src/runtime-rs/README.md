@@ -166,6 +166,15 @@ lowers remain readable. Restores place helper files in private restore
 storage and retain their ownership for subsequent checkpoints. Shared
 EROFS layer files are not removed during cleanup.
 
+Cloud Hypervisor workload checkpoints also include `vm/disk-map.json`
+(disk-map format version 1). It records each Kata workload block-device ID
+and its native CLH disk ID. Restore matches disks by these IDs, not by their
+position in the snapshot configuration or by the order of reusable Kata
+block indices. Guest boot-image disks are excluded. Missing, duplicate, or
+unexpected disk associations cause restore to fail before the private
+snapshot configuration is rewritten. Older CLH workload checkpoints without
+this metadata must be recreated; there is no positional fallback.
+
 ## Build from Source and Install
 
 ### Prerequisites
