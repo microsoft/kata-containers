@@ -27,6 +27,18 @@ common_file="${script_dir}/common.sh"
 # shellcheck source=tools/osbuilder/node-builder/azure-linux/common.sh
 source "${common_file}"
 
+# Fast debug builds relink runtime-rs faster. The Makefile sets BUILD_TYPE := release and only passes
+# BUILD_TYPE=debug to its recipes, with AGENT_BUILD_TYPE=debug, when it builds its debug branch, so a BUILD_TYPE
+# environment variable can't select them on its own. Kata-CC builds keep the release settings.
+fast_debug_build=no
+if [[ "${BUILD_TYPE:-}" == "debug" && "${AGENT_BUILD_TYPE}" == "debug" ]]; then
+	case "${FAST_DEBUG_BUILD-yes}" in
+	yes) [[ "${CONF_PODS}" == "yes" ]] || fast_debug_build=yes ;;
+	no) ;;
+	*) die "FAST_DEBUG_BUILD must be yes (default) or no, not '${FAST_DEBUG_BUILD}'" ;;
+	esac
+fi
+
 runtime_go_make_flags=(
 	"SKIP_GO_VERSION_CHECK=1"
 	# Upstream defaults src/runtime to STATIC=yes on x86_64, which exports
@@ -66,6 +78,11 @@ runtime_rs_make_flags=(
 	"DEFOVERHEADVCPUS_CLH=0"
 	"DEFSTATICSANDBOXWORKLOADVCPUS=1"
 )
+
+# Full LTO with a single codegen unit makes relinking runtime-rs take minutes after any change
+if [[ "${fast_debug_build}" == "yes" ]]; then
+	runtime_rs_make_flags+=("RELEASE_LTO=false" "RELEASE_CODEGEN_UNITS=16")
+fi
 
 # - for vanilla Kata we use the kernel binary and explicitly set DEFSTATICRESOURCEMGMT_CLH.
 # - for ConfPods the OpenVMM SNP config boots an IGVM (kernel and dm-verity cmdline inside)
