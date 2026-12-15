@@ -143,6 +143,14 @@ impl CloudHypervisorInner {
         }
     }
 
+    pub(crate) async fn remove_restored_device(&mut self, device_id: &str) -> Result<()> {
+        let rm_data = VmRemoveDeviceData {
+            id: device_id.to_string(),
+        };
+        cloud_hypervisor_vm_device_remove(&self.api_socket, rm_data).await?;
+        Ok(())
+    }
+
     pub(crate) async fn update_device(&mut self, _device: DeviceType) -> Result<()> {
         Ok(())
     }
@@ -202,7 +210,7 @@ impl CloudHypervisorInner {
 
         let device_config = DeviceConfig {
             path: PathBuf::from(sysfsdev),
-            iommu: false.into(),
+            iommu: false,
             ..Default::default()
         };
 
@@ -445,7 +453,7 @@ impl CloudHypervisorInner {
                     let sysfsdev = primary_device.sysfs_path.clone();
                     let device_config = DeviceConfig {
                         path: PathBuf::from(sysfsdev),
-                        iommu: false.into(),
+                        iommu: false,
                         ..Default::default()
                     };
                     info!(
@@ -552,6 +560,7 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
             sparse: true,
             image_type,
             backing_files,
+            extent_anchor_path: blkcfg.extent_anchor_path,
             ..Default::default()
         };
 
@@ -820,5 +829,26 @@ mod tests {
                 assert!(error.to_string().contains("must be normalized"));
             }
         }
+    }
+
+    #[test]
+    fn test_vmdk_extent_anchor_to_diskconfig() {
+        let disk = DiskConfig::try_from(BlockConfigModern {
+            path_on_host: "/run/kata/merged_fs.vmdk".to_string(),
+            source: BlockSourceFormat::Vmdk(VmdkConfig::default()),
+            extent_anchor_path: Some("/".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(disk.image_type, ImageType::FlatVmdk);
+        assert!(disk.backing_files);
+        assert_eq!(disk.extent_anchor_path, Some("/".into()));
+        let disk_json = serde_json::to_value(disk).unwrap();
+        assert_eq!(disk_json["image_type"], "FlatVmdk");
+        assert_eq!(disk_json["extent_anchor_path"], "/");
+
+        let raw = DiskConfig::try_from(BlockConfigModern::default()).unwrap();
+        assert!(raw.extent_anchor_path.is_none());
     }
 }

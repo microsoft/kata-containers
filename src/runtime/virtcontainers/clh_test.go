@@ -9,6 +9,7 @@ package virtcontainers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -110,6 +111,11 @@ func (c *clhClientMock) VmResizePut(ctx context.Context, vmResize chclient.VmRes
 }
 
 //nolint:golint
+func (c *clhClientMock) VmResizeZonePut(ctx context.Context, vmResizeZone chclient.VmResizeZone) (*http.Response, error) {
+	return nil, nil
+}
+
+//nolint:golint
 func (c *clhClientMock) VmAddDevicePut(ctx context.Context, deviceConfig chclient.DeviceConfig) (chclient.PciDeviceInfo, *http.Response, error) {
 	return chclient.PciDeviceInfo{}, nil, nil
 }
@@ -148,9 +154,46 @@ func (c *clhClientMock) ResumeVM(ctx context.Context) (*http.Response, error) {
 	return nil, nil
 }
 
-func TestClhIommuType(t *testing.T) {
-	assert.Equal(t, chclient.IOMMUTYPE_OFF, clhIommuType(false))
-	assert.Equal(t, chclient.IOMMUTYPE_VIRTIO, clhIommuType(true))
+func TestClhRtcConfig(t *testing.T) {
+	mshvDevice := filepath.Join(t.TempDir(), "mshv")
+	if err := os.WriteFile(mshvDevice, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		devicePath string
+		iommu      bool
+		wantRTC    bool
+	}{
+		{"mshv", mshvDevice, false, true},
+		{"mshv with iommu", mshvDevice, true, true},
+		{"kvm", mshvDevice + ".missing", false, false},
+		{"kvm with iommu", mshvDevice + ".missing", true, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert := assert.New(t)
+			vmConfig := chclient.NewVmConfig(*chclient.NewPayloadConfig())
+			vmConfig.Rtc = clhRtcConfig(test.devicePath, test.iommu)
+			assert.Equal(test.wantRTC, vmConfig.HasRtc())
+
+			data, err := json.Marshal(vmConfig)
+			if !assert.NoError(err) {
+				return
+			}
+			var serialized map[string]json.RawMessage
+			if !assert.NoError(json.Unmarshal(data, &serialized)) {
+				return
+			}
+			rtcJSON, hasRTC := serialized["rtc"]
+			assert.Equal(test.wantRTC, hasRTC)
+			if test.wantRTC && assert.NotNil(vmConfig.Rtc) {
+				assert.Equal(test.iommu, vmConfig.Rtc.GetIommu())
+				assert.JSONEq(fmt.Sprintf(`{"iommu":%t}`, test.iommu), string(rtcJSON))
+			}
+		})
+	}
 }
 
 func TestCloudHypervisorAddVSock(t *testing.T) {
@@ -521,6 +564,10 @@ func TestClhCreateVM(t *testing.T) {
 	assert.NoError(err)
 	config6.DisableNestedVirtualization = true
 
+	config7, err := newClhConfig()
+	assert.NoError(err)
+	config7.IOMMU = true
+
 	type testData struct {
 		config      HypervisorConfig
 		expectError bool
@@ -536,6 +583,7 @@ func TestClhCreateVM(t *testing.T) {
 		{config4, false, true, true},
 		{config5, false, true, true},
 		{config6, false, true, false},
+		{config7, false, true, true},
 	}
 
 	for i, d := range data {
@@ -550,10 +598,23 @@ func TestClhCreateVM(t *testing.T) {
 
 		assert.NoError(err, msg)
 
-		assert.Equal(d.wantNested, clh.vmconfig.Cpus.GetNested(), msg)
+		assert.Equal(d.wantNested && !pathExists("/dev/mshv"), clh.vmconfig.Cpus.GetNested(), msg)
 
 		if d.configMatch {
 			assert.Exactly(d.config, clh.config, msg)
+		}
+
+		vmConfigJSON, err := json.Marshal(clh.vmconfig)
+		assert.NoError(err, msg)
+		// The fork's CLH predates v54 and rejects iommu sent as a string.
+		assert.NotContains(string(vmConfigJSON), `"iommu":"`, msg)
+		assert.Contains(string(vmConfigJSON), fmt.Sprintf(`"iommu":%t`, d.config.IOMMU), msg)
+		var vmConfig map[string]json.RawMessage
+		assert.NoError(json.Unmarshal(vmConfigJSON, &vmConfig), msg)
+		rtcJSON, hasRTC := vmConfig["rtc"]
+		assert.Equal(pathExists("/dev/mshv"), hasRTC, msg)
+		if hasRTC {
+			assert.JSONEq(fmt.Sprintf(`{"iommu":%t}`, d.config.IOMMU), string(rtcJSON), msg)
 		}
 	}
 }
@@ -631,6 +692,39 @@ func TestClhSaveVM(t *testing.T) {
 		expectedDestinationURL := "file://" + filepath.Dir(clhConfig.MemoryPath)
 		assert.Equal(expectedDestinationURL, mockClient.snapshotRequest.GetDestinationUrl())
 	}
+}
+
+func TestClhSaveVMWarnsHotpluggedFileBackedZone(t *testing.T) {
+	assert := assert.New(t)
+
+	store, err := persist.GetDriver()
+	assert.NoError(err)
+
+	clhConfig, err := newClhConfig()
+	assert.NoError(err)
+	clhConfig.MemoryPath = filepath.Join(store.RunVMStoragePath(), "memory")
+	clhConfig.VMStorePath = store.RunVMStoragePath()
+	clhConfig.RunStorePath = store.RunStoragePath()
+
+	mockClient := &clhClientMock{}
+	// Simulate a restored template VM that has grown its file-backed virtio-mem
+	// zone (hotplugged_size > 0). SaveVM should warn but still proceed.
+	zone := chclient.NewMemoryZoneConfig("mem0", int64(512*utils.MiB.ToBytes()))
+	zone.SetFile(clhConfig.MemoryPath)
+	zone.HotpluggedSize = func(i int64) *int64 { return &i }(int64(1024 * utils.MiB.ToBytes()))
+	mockClient.vmInfo.Config = *chclient.NewVmConfig(*chclient.NewPayloadConfig())
+	mockClient.vmInfo.Config.Memory = chclient.NewMemoryConfig(0)
+	mockClient.vmInfo.Config.Memory.Zones = &[]chclient.MemoryZoneConfig{*zone}
+
+	clh := &cloudHypervisor{
+		config:    clhConfig,
+		APIClient: mockClient,
+	}
+
+	err = clh.SaveVM()
+	assert.NoError(err)
+	// The snapshot must still have been attempted despite the warning.
+	assert.NotNil(mockClient.snapshotRequest)
 }
 
 func TestCloudHypervisorStartSandbox(t *testing.T) {

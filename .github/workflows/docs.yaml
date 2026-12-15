@@ -2,8 +2,7 @@ name: Documentation
 on:
   push:
     branches:
-      - main
-
+      - up/4.4.0
 permissions: {}
 
 concurrency:

@@ -6,6 +6,9 @@
 
 use crate::health_check::HealthCheck;
 use crate::oom::CrioOomNotifier;
+use crate::restore::{
+    RestoreCompletedSlot, RestoreContext, RestoreGuestMount, RestoreIdentity, RestoreLiveSlot,
+};
 use agent::kata::KataAgent;
 use agent::types::{KernelModule, SetPolicyRequest};
 use agent::{
@@ -15,7 +18,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use common::error::is_normal_oom_shutdown_error;
 use common::types::utils::option_system_time_into;
-use common::types::ContainerProcess;
+use common::types::{ContainerProcess, GuestContainerId, HostContainerId};
 use common::{
     message::{Action, Message},
     types::DEFAULT_SHM_SIZE,
@@ -33,6 +36,11 @@ use containerd_shim_protos::events::task::{TaskExit, TaskOOM};
 use hypervisor::ch::CloudHypervisor;
 use hypervisor::device::topology::PCIePort;
 use hypervisor::device::util::{get_host_path, DEVICE_TYPE_CHAR};
+#[cfg(all(
+    feature = "openvmm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use hypervisor::openvmm::OpenVmm;
 use hypervisor::remote::Remote;
 use hypervisor::VsockConfig;
 use hypervisor::HYPERVISOR_REMOTE;
@@ -43,23 +51,21 @@ use hypervisor::HYPERVISOR_REMOTE;
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use hypervisor::{firecracker::Firecracker, HYPERVISOR_FIRECRACKER};
-use hypervisor::{is_vfio_ap_device, BlockConfigModern, Hypervisor, VfioDeviceBase};
-#[cfg(all(
-    feature = "openvmm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-use hypervisor::{openvmm::OpenVmm, HYPERVISOR_NAME_OPENVMM};
+use hypervisor::{
+    is_vfio_ap_device, BlockConfigModern, Hypervisor, RestoreVmRequest, VfioDeviceBase,
+};
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use hypervisor::{
     utils::{
-        authorize_rootless_device, authorize_rootless_socket, get_hvsock_path,
-        remove_vmm_user_runtime_dir, uses_native_ccw_bus, vmm_user_runtime_dir,
-        vmm_user_runtime_dir_is_recorded,
+        authorize_rootless_device, authorize_rootless_socket, create_dir_all_with_inherit_owner,
+        get_hvsock_path, remove_dir_all_if_exists, remove_vmm_user_runtime_dir,
+        uses_native_ccw_bus, vmm_user_runtime_dir, vmm_user_runtime_dir_is_recorded,
     },
     HybridVsockConfig, DEFAULT_GUEST_VSOCK_CID,
 };
 use hypervisor::{BlockDeviceAio, PortDeviceConfig};
 use hypervisor::{ProtectionDeviceConfig, SevSnpConfig, TdxConfig};
+use kata_sys_util::fs::reflink_copy_0600;
 use kata_sys_util::hooks::HookStates;
 use kata_sys_util::netns::{is_pinned_netns, is_proc_pid_netns, pin_netns, remove_netns};
 use kata_sys_util::protection::{available_guest_protection, GuestProtection};
@@ -71,7 +77,9 @@ use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
-use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
+#[cfg(feature = "openvmm")]
+use kata_types::config::hypervisor::{snp_igvm_enabled, HYPERVISOR_NAME_OPENVMM};
+use kata_types::config::hypervisor::{MemoryRestoreMode, VIRTIO_BLK_CCW, VIRTIO_BLK_PCI};
 use kata_types::config::{hypervisor::Factory, TomlConfig};
 use kata_types::initdata::{calculate_initdata_digest, ProtectedPlatform};
 use kata_types::rootless::is_rootless;
@@ -89,10 +97,16 @@ use resource::network::{
 };
 use resource::{ResourceConfig, ResourceManager};
 use runtime_spec as spec;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::convert::TryFrom;
+use std::ffi::OsStr;
+use std::fs;
 use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -106,6 +120,11 @@ use crate::vmm_process::VmmProcessIdentity;
 use crate::UNKNOWN_EXIT_STATUS;
 
 pub(crate) const VIRTCONTAINER: &str = "virt_container";
+const VMM_START_TIMEOUT_SECS: i32 = 10_000;
+const SNAPSHOT_MANIFEST_FILE: &str = "kata-snapshot.json";
+const SNAPSHOT_MANIFEST_FORMAT_VERSION: u32 = 1;
+const RESTORE_WORKSPACE_DIR: &str = ".restore";
+const RESTORE_WORKSPACE_RECORD: &str = "restore-workspace";
 
 const STOP_VM_TIMEOUT: Duration = Duration::from_secs(15);
 const LATE_VM_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -115,8 +134,1185 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 // Failed Cloud Hypervisor stops may never report an exit, so keep this short.
 const VMM_EXIT_RECORD_GRACE: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotFileManifest {
+    // Structural inventory only; transfer integrity belongs to artifact ingestion.
+    path: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotLiveContainerManifest {
+    cri_name: String,
+    // Source host ID keys packaged storage; guest ID addresses captured state.
+    source_host_id: String,
+    snapshot_guest_id: String,
+    oci_identity_version: u32,
+    oci_identity_sha256: String,
+    node_local_mounts: Vec<SnapshotMountManifest>,
+    readonly_disk_id: String,
+    readonly_disk: String,
+    writable_disk_id: Option<String>,
+    writable_disk: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotMountManifest {
+    // Destination is semantic OCI identity; guest_source is captured backing.
+    destination: String,
+    guest_source: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotCompletedContainerManifest {
+    cri_name: String,
+    exit_code: i32,
+    oci_identity_version: u32,
+    oci_identity_sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotAgentTransportManifest {
+    contract_version: u32,
+    state: String,
+    server_port: u32,
+    log_port: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotManifest {
+    runtime_version: String,
+    format_version: u32,
+    hypervisor: String,
+    source_sandbox_id: String,
+    agent_transport: SnapshotAgentTransportManifest,
+    live_containers: Vec<SnapshotLiveContainerManifest>,
+    completed_containers: Vec<SnapshotCompletedContainerManifest>,
+    files: Vec<SnapshotFileManifest>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotRuntimeVersionManifest {
+    runtime_version: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFormatVersionManifest {
+    format_version: u32,
+}
+
+struct SavedRestoreNetwork {
+    id: String,
+    tap_queue_count: usize,
+}
+
+fn valid_sha256_digest(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn relative_snapshot_path(root: &Path, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(root).with_context(|| {
+        format!(
+            "snapshot path {} escapes {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(anyhow!(
+            "snapshot manifest path is not a clean relative path: {}",
+            relative.display()
+        ));
+    }
+    Ok(relative.to_string_lossy().to_string())
+}
+
+fn snapshot_file_manifest(root: &Path, path: &Path) -> Result<SnapshotFileManifest> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(anyhow!(
+            "snapshot artifact is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(SnapshotFileManifest {
+        path: relative_snapshot_path(root, path)?,
+        size: metadata.len(),
+    })
+}
+
+fn snapshot_disk_id(config: &serde_json::Value, path: &Path) -> Result<String> {
+    let matches = config
+        .get("disks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("snapshot config missing disks"))?
+        .iter()
+        .filter(|disk| disk.get("path").and_then(serde_json::Value::as_str) == path.to_str())
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(anyhow!(
+            "snapshot config has {} entries for disk {}",
+            matches.len(),
+            path.display()
+        ));
+    }
+    matches[0]
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("snapshot disk {} has no ID", path.display()))
+}
+
+fn clean_relative_snapshot_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(anyhow!(
+            "snapshot manifest path is not a clean relative path: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validated_snapshot_file(snapshot_dir: &Path, relative: &Path) -> Result<PathBuf> {
+    clean_relative_snapshot_path(relative)?;
+    let path = snapshot_dir.join(relative);
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("snapshot file is unavailable: {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(anyhow!(
+            "snapshot artifact is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if path.canonicalize()? != path {
+        return Err(anyhow!(
+            "snapshot artifact contains a symlinked component: {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn restore_source_from_annotations(
+    annotations: &std::collections::HashMap<String, String>,
+    snapshot_root: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(value) = annotations.get(kata_types::annotations::KATA_ANNO_SNAPSHOT_NAME) else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err(anyhow!("snapshot-name annotation is empty"));
+    }
+    let snapshot_name = Path::new(value);
+    let mut components = snapshot_name.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(anyhow!(
+            "snapshot-name must be a single path component: {value}"
+        ));
+    }
+    if value == RESTORE_WORKSPACE_DIR {
+        return Err(anyhow!(
+            "snapshot-name {value} is reserved for restore workspaces"
+        ));
+    }
+    if !snapshot_root.is_absolute() {
+        return Err(anyhow!(
+            "snapshot_root must be an absolute path: {}",
+            snapshot_root.display()
+        ));
+    }
+    let root_metadata = fs::symlink_metadata(snapshot_root)
+        .with_context(|| format!("snapshot_root is unavailable: {}", snapshot_root.display()))?;
+    if !root_metadata.file_type().is_dir() {
+        return Err(anyhow!(
+            "snapshot_root is not a directory: {}",
+            snapshot_root.display()
+        ));
+    }
+    if snapshot_root.canonicalize()? != snapshot_root {
+        return Err(anyhow!(
+            "snapshot_root contains a symlink or non-canonical component: {}",
+            snapshot_root.display()
+        ));
+    }
+    let restore_source = snapshot_root.join(snapshot_name);
+    let metadata = fs::symlink_metadata(&restore_source)
+        .with_context(|| format!("snapshot is unavailable: {}", restore_source.display()))?;
+    if !metadata.file_type().is_dir() {
+        return Err(anyhow!(
+            "snapshot is not a directory: {}",
+            restore_source.display()
+        ));
+    }
+    if restore_source.canonicalize()? != restore_source {
+        return Err(anyhow!(
+            "snapshot path contains a symlink or non-canonical component: {}",
+            restore_source.display()
+        ));
+    }
+    Ok(Some(restore_source))
+}
+
+fn load_restore_manifest(snapshot_dir: &Path, package_version: &str) -> Result<SnapshotManifest> {
+    let manifest_path = snapshot_dir.join(SNAPSHOT_MANIFEST_FILE);
+    let metadata = fs::symlink_metadata(&manifest_path).with_context(|| {
+        format!(
+            "snapshot manifest is unavailable: {}",
+            manifest_path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(anyhow!(
+            "snapshot manifest is not a regular file: {}",
+            manifest_path.display()
+        ));
+    }
+    let manifest_data = fs::read(&manifest_path)
+        .with_context(|| format!("read snapshot manifest {}", manifest_path.display()))?;
+    let runtime_version: SnapshotRuntimeVersionManifest = serde_json::from_slice(&manifest_data)
+        .with_context(|| {
+            format!(
+                "parse snapshot manifest runtime version {}",
+                manifest_path.display()
+            )
+        })?;
+    if runtime_version.runtime_version != package_version {
+        return Err(anyhow!(
+            "snapshot Kata runtime version mismatch: snapshot version {}, current version {}",
+            runtime_version.runtime_version,
+            package_version
+        ));
+    }
+
+    let format_version: SnapshotFormatVersionManifest = serde_json::from_slice(&manifest_data)
+        .with_context(|| {
+            format!(
+                "parse snapshot manifest format version {}",
+                manifest_path.display()
+            )
+        })?;
+    let manifest: SnapshotManifest = match format_version.format_version {
+        SNAPSHOT_MANIFEST_FORMAT_VERSION => serde_json::from_slice(&manifest_data)
+            .with_context(|| format!("parse snapshot manifest {}", manifest_path.display()))?,
+        version => {
+            return Err(anyhow!(
+                "unsupported snapshot manifest format version {}; supported version is {}",
+                version,
+                SNAPSHOT_MANIFEST_FORMAT_VERSION
+            ))
+        }
+    };
+    if manifest.hypervisor != "cloud-hypervisor" || manifest.source_sandbox_id.is_empty() {
+        return Err(anyhow!("unsupported snapshot manifest contract"));
+    }
+    if manifest.agent_transport.contract_version != 1
+        || manifest.agent_transport.state != "disconnected-listening"
+        || manifest.agent_transport.server_port == 0
+        || manifest.agent_transport.log_port == 0
+    {
+        return Err(anyhow!("unsupported snapshot agent transport contract"));
+    }
+
+    let mut declared_files = HashSet::new();
+    for file in &manifest.files {
+        let relative = Path::new(&file.path);
+        if !declared_files.insert(file.path.as_str()) {
+            return Err(anyhow!("duplicate snapshot file {}", file.path));
+        }
+        let path = validated_snapshot_file(snapshot_dir, relative)?;
+        if fs::metadata(&path)?.len() != file.size {
+            return Err(anyhow!(
+                "snapshot artifact metadata mismatch for {}",
+                file.path
+            ));
+        }
+    }
+    for required in ["clh/config.json", "clh/state.json", "runtime-state.json"] {
+        if !declared_files.contains(required) {
+            return Err(anyhow!("snapshot manifest does not declare {required}"));
+        }
+    }
+
+    // CRI names select restore slots, host IDs key packaged storage, and guest
+    // IDs address the captured processes. Each namespace must be unambiguous.
+    let mut names = HashSet::new();
+    let mut host_ids = HashSet::new();
+    let mut guest_ids = HashSet::new();
+    let mut pause_count = 0;
+    for container in &manifest.live_containers {
+        if container.cri_name.is_empty()
+            || container.source_host_id.is_empty()
+            || container.snapshot_guest_id.is_empty()
+            || container.oci_identity_version != crate::restore::OCI_IDENTITY_VERSION
+            || !valid_sha256_digest(&container.oci_identity_sha256)
+            || !host_ids.insert(container.source_host_id.as_str())
+            || !guest_ids.insert(container.snapshot_guest_id.as_str())
+            || container.readonly_disk_id.trim().is_empty()
+            || container.writable_disk_id.is_some() != container.writable_disk.is_some()
+            || container
+                .writable_disk_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+            || !names.insert(container.cri_name.as_str())
+        {
+            return Err(anyhow!("snapshot live container contract is invalid"));
+        }
+        kata_sys_util::validate::verify_id(&container.source_host_id)
+            .context("validate snapshot source host ID")?;
+        kata_sys_util::validate::verify_id(&container.snapshot_guest_id)
+            .context("validate snapshot guest ID")?;
+        if container.cri_name == "POD" {
+            pause_count += 1;
+            if container.source_host_id != manifest.source_sandbox_id {
+                return Err(anyhow!(
+                    "snapshot pause container does not match sandbox ID"
+                ));
+            }
+        }
+        let mut mount_destinations = HashSet::new();
+        for mount in &container.node_local_mounts {
+            let destination = Path::new(&mount.destination);
+            let guest_source = Path::new(&mount.guest_source);
+            let trusted_guest_root = Path::new("/run/kata-containers");
+            if !destination.is_absolute()
+                || destination
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+                || guest_source == trusted_guest_root
+                || !guest_source.starts_with(trusted_guest_root)
+                || guest_source
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+                || !mount_destinations.insert(mount.destination.as_str())
+            {
+                return Err(anyhow!("snapshot node-local mount mapping is invalid"));
+            }
+        }
+        for disk in std::iter::once(container.readonly_disk.as_str())
+            .chain(container.writable_disk.as_deref())
+        {
+            validated_snapshot_file(snapshot_dir, Path::new(disk))?;
+            if !declared_files.contains(disk) {
+                return Err(anyhow!("snapshot manifest does not declare disk {disk}"));
+            }
+        }
+    }
+    for container in &manifest.completed_containers {
+        if container.cri_name.is_empty()
+            || container.oci_identity_version != crate::restore::OCI_IDENTITY_VERSION
+            || !valid_sha256_digest(&container.oci_identity_sha256)
+            || !names.insert(container.cri_name.as_str())
+        {
+            return Err(anyhow!("snapshot completed container contract is invalid"));
+        }
+    }
+    if pause_count != 1 {
+        return Err(anyhow!(
+            "snapshot requires exactly one live pause container, found {pause_count}"
+        ));
+    }
+    Ok(manifest)
+}
+
+fn prepare_restore_source(
+    snapshot_dir: &Path,
+    private_dir: &Path,
+    manifest: &SnapshotManifest,
+) -> Result<PathBuf> {
+    // Immutable snapshot state remains caller-owned. The target gets a private
+    // CLH config and private writable disks so one restore cannot mutate the
+    // source artifact or another clone.
+    let private_parent = private_dir
+        .parent()
+        .ok_or_else(|| anyhow!("private restore directory has no parent"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(private_parent)
+        .with_context(|| {
+            format!(
+                "create private restore workspace {}",
+                private_parent.display()
+            )
+        })?;
+    let parent_metadata = fs::symlink_metadata(private_parent)?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        return Err(anyhow!(
+            "private restore workspace is not a directory: {}",
+            private_parent.display()
+        ));
+    }
+    fs::set_permissions(private_parent, fs::Permissions::from_mode(0o700))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(private_dir)
+        .with_context(|| format!("create private restore directory {}", private_dir.display()))?;
+    let restore_source = private_dir.join("clh");
+    fs::DirBuilder::new().mode(0o700).create(&restore_source)?;
+    let private_config_path = restore_source.join("config.json");
+    let snapshot_config = validated_snapshot_file(snapshot_dir, Path::new("clh/config.json"))?;
+    reflink_copy_0600(&snapshot_config, &private_config_path)
+        .context("copy private restore config")?;
+    let snapshot_state = validated_snapshot_file(snapshot_dir, Path::new("clh/state.json"))?;
+    std::os::unix::fs::symlink(snapshot_state, restore_source.join("state.json"))
+        .context("link immutable restore state")?;
+    let memory_ranges = snapshot_dir.join("clh/memory-ranges");
+    if fs::symlink_metadata(&memory_ranges).is_ok() {
+        let memory_ranges = validated_snapshot_file(snapshot_dir, Path::new("clh/memory-ranges"))?;
+        std::os::unix::fs::symlink(&memory_ranges, restore_source.join("memory-ranges"))
+            .context("link immutable restore memory")?;
+    }
+
+    let mut replacements = HashMap::<String, PathBuf>::new();
+    let mut private_writable_ids = HashSet::new();
+    for container in &manifest.live_containers {
+        let readonly = validated_snapshot_file(snapshot_dir, Path::new(&container.readonly_disk))?;
+        match replacements.get(&container.readonly_disk_id) {
+            Some(existing) if existing != &readonly => {
+                return Err(anyhow!(
+                    "snapshot disk ID {} maps to conflicting paths",
+                    container.readonly_disk_id
+                ));
+            }
+            Some(_) => {}
+            None => {
+                replacements.insert(container.readonly_disk_id.clone(), readonly);
+            }
+        }
+        if let (Some(writable_id), Some(writable)) = (
+            container.writable_disk_id.as_ref(),
+            container.writable_disk.as_ref(),
+        ) {
+            let private_container = private_dir
+                .join("containers")
+                .join(&container.source_host_id);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&private_container)?;
+            let private_writable = private_container.join("rwlayer.img");
+            let source_writable = validated_snapshot_file(snapshot_dir, Path::new(writable))?;
+            reflink_copy_0600(&source_writable, &private_writable)
+                .with_context(|| format!("clone private writable disk {writable}"))?;
+            if replacements
+                .insert(writable_id.clone(), private_writable)
+                .is_some()
+            {
+                return Err(anyhow!("duplicate snapshot disk ID {writable_id}"));
+            }
+            private_writable_ids.insert(writable_id.clone());
+        }
+    }
+
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&private_config_path)?)
+        .context("parse private restore config")?;
+    let disks = config
+        .get_mut("disks")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow!("snapshot config missing disks"))?;
+    let mut rewritten = HashSet::new();
+    for disk in disks {
+        let Some(id) = disk
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(path) = replacements.get(&id) else {
+            continue;
+        };
+        if !rewritten.insert(id.clone()) {
+            return Err(anyhow!("snapshot config contains duplicate disk ID {id}"));
+        }
+        let disk = disk
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("snapshot config has invalid disk"))?;
+        disk.insert(
+            "path".to_string(),
+            serde_json::Value::String(path.display().to_string()),
+        );
+        if private_writable_ids.contains(&id) {
+            disk.insert("sparse".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    let expected = replacements.keys().cloned().collect::<HashSet<_>>();
+    if rewritten != expected {
+        return Err(anyhow!(
+            "snapshot config did not reference manifest disk IDs: {:?}",
+            expected.difference(&rewritten).collect::<Vec<_>>()
+        ));
+    }
+    fs::write(&private_config_path, serde_json::to_vec(&config)?)?;
+    Ok(restore_source)
+}
+
+fn private_restore_dir(snapshot_root: &Path, sid: &str) -> PathBuf {
+    snapshot_root.join(RESTORE_WORKSPACE_DIR).join(sid)
+}
+
+fn sandbox_run_dir(sid: &str) -> Result<PathBuf> {
+    kata_sys_util::validate::verify_id(sid).context("verify sandbox ID")?;
+    Ok(PathBuf::from(kata_types::prefix_with_rootless_dir(
+        kata_types::config::KATA_PATH,
+    ))
+    .join(sid))
+}
+
+// Written before the workspace exists, so a shim that dies mid-restore still leaves a cleanup trail.
+fn record_restore_workspace(run_dir: &Path, workspace: &Path) -> Result<()> {
+    create_dir_all_with_inherit_owner(run_dir, 0o750)
+        .with_context(|| format!("create sandbox run directory {}", run_dir.display()))?;
+    let staging = run_dir.join(format!(".{RESTORE_WORKSPACE_RECORD}.partial"));
+    fs::write(&staging, workspace.as_os_str().as_bytes())
+        .context("write restore workspace record")?;
+    fs::rename(&staging, run_dir.join(RESTORE_WORKSPACE_RECORD))
+        .context("publish restore workspace record")
+}
+
+fn recorded_restore_workspace(run_dir: &Path, sid: &str) -> Result<Option<PathBuf>> {
+    let record = run_dir.join(RESTORE_WORKSPACE_RECORD);
+    let workspace = match fs::read(&record) {
+        Ok(bytes) => PathBuf::from(OsStr::from_bytes(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", record.display())),
+    };
+    // The record drives a recursive delete, so accept only `<absolute root>/.restore/<sid>`.
+    let valid = workspace.is_absolute()
+        && workspace
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+        && workspace.file_name() == Some(OsStr::new(sid))
+        && workspace.parent().and_then(Path::file_name) == Some(OsStr::new(RESTORE_WORKSPACE_DIR));
+    if !valid {
+        return Err(anyhow!(
+            "invalid restore workspace record {}",
+            workspace.display()
+        ));
+    }
+    Ok(Some(workspace))
+}
+
+fn remove_restore_workspace(run_dir: &Path, workspace: Option<&Path>) -> Result<()> {
+    if let Some(workspace) = workspace {
+        remove_dir_all_if_exists(workspace)
+            .with_context(|| format!("remove restore workspace {}", workspace.display()))?;
+    }
+    match fs::remove_file(run_dir.join(RESTORE_WORKSPACE_RECORD)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).context("remove restore workspace record")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Remove the recorded restore workspace without loading sandbox state or config.
+pub fn cleanup_restore_workspace(sid: &str) -> Result<()> {
+    let run_dir = sandbox_run_dir(sid)?;
+    let workspace = recorded_restore_workspace(&run_dir, sid)?;
+    remove_restore_workspace(&run_dir, workspace.as_deref())
+}
+
+fn restored_rootfs_configs(
+    snapshot_dir: &Path,
+    private_dir: &Path,
+    manifest: &SnapshotManifest,
+) -> Result<Vec<resource::rootfs::RestoredRootfsConfig>> {
+    let writable_disks = manifest
+        .live_containers
+        .iter()
+        .filter_map(|container| container.writable_disk.as_deref())
+        .map(PathBuf::from)
+        .collect::<HashSet<_>>();
+
+    manifest
+        .live_containers
+        .iter()
+        .map(|container| {
+            let prefix = PathBuf::from("containers").join(&container.source_host_id);
+            let readonly = PathBuf::from(&container.readonly_disk);
+            let readonly_prefix = readonly
+                .parent()
+                .ok_or_else(|| anyhow!("snapshot readonly disk has no parent"))?;
+            let writable = container.writable_disk.as_ref().map(PathBuf::from);
+            let private_writable = writable.as_ref().map(|_| {
+                private_dir
+                    .join("containers")
+                    .join(&container.source_host_id)
+                    .join("rwlayer.img")
+            });
+            let files = manifest
+                .files
+                .iter()
+                .map(|file| PathBuf::from(&file.path))
+                .filter(|path| {
+                    path.starts_with(&prefix)
+                        || (path.starts_with(readonly_prefix) && !writable_disks.contains(path))
+                })
+                .map(|path| {
+                    if writable.as_ref() == Some(&path) {
+                        private_writable
+                            .clone()
+                            .ok_or_else(|| anyhow!("restored writable disk is unavailable"))
+                    } else {
+                        Ok(snapshot_dir.join(path))
+                    }
+                })
+                .collect::<Result<HashSet<_>>>()?
+                .into_iter()
+                .collect::<Vec<_>>();
+            Ok(resource::rootfs::RestoredRootfsConfig {
+                cri_name: container.cri_name.clone(),
+                host_id: container.source_host_id.clone(),
+                guest_id: container.snapshot_guest_id.clone(),
+                device_ids: std::iter::once(container.readonly_disk_id.clone())
+                    .chain(container.writable_disk_id.clone())
+                    .collect(),
+                readonly_disk: snapshot_dir.join(readonly),
+                writable_disk: private_writable,
+                files,
+            })
+        })
+        .collect()
+}
+
+fn saved_restore_network(snapshot_dir: &Path) -> Result<SavedRestoreNetwork> {
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(snapshot_dir.join("clh/config.json"))?)
+            .context("parse saved CLH network config")?;
+    let networks = config
+        .get("net")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("snapshot config missing network devices"))?;
+    if networks.len() != 1 {
+        return Err(anyhow!(
+            "snapshot restore requires exactly one saved network device, found {}",
+            networks.len()
+        ));
+    }
+    let network = &networks[0];
+    if network
+        .get("vhost_user")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("vhost-user snapshot restore is not supported"));
+    }
+    let id = network
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("saved restore network has no device ID"))?;
+    let virtio_queue_count = network
+        .get("num_queues")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|queues| usize::try_from(queues).ok())
+        .filter(|queues| *queues > 0 && *queues % 2 == 0)
+        .ok_or_else(|| anyhow!("saved restore network has invalid virtio queue count"))?;
+    Ok(SavedRestoreNetwork {
+        id: id.to_string(),
+        tap_queue_count: virtio_queue_count / 2,
+    })
+}
+
+#[cfg(test)]
+mod snapshot_manifest_tests {
+    use super::*;
+
+    const TEST_PACKAGE_VERSION: &str = "4.1.0.kata0-7";
+
+    fn snapshot_annotations(name: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            kata_types::annotations::KATA_ANNO_SNAPSHOT_NAME.to_string(),
+            name.to_string(),
+        )])
+    }
+
+    #[test]
+    fn restore_source_joins_snapshot_name_to_configured_root() {
+        let snapshot_root = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_root.path().join("busybox-kata");
+        fs::create_dir(&snapshot).unwrap();
+
+        let restore_source = restore_source_from_annotations(
+            &snapshot_annotations("busybox-kata"),
+            snapshot_root.path(),
+        )
+        .unwrap();
+
+        assert_eq!(restore_source, Some(snapshot));
+    }
+
+    #[test]
+    fn private_restore_storage_is_beneath_snapshot_root() {
+        assert_eq!(
+            private_restore_dir(Path::new("/var/lib/kata/snapshots"), "sandbox-id"),
+            Path::new("/var/lib/kata/snapshots/.restore/sandbox-id")
+        );
+    }
+
+    #[test]
+    fn restore_workspace_record_drives_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let run_dir = root.path().join("run/sandbox-id");
+        let workspace = private_restore_dir(&root.path().join("snapshots"), "sandbox-id");
+
+        record_restore_workspace(&run_dir, &workspace).unwrap();
+        fs::create_dir_all(workspace.join("containers/source")).unwrap();
+        fs::write(workspace.join("containers/source/rwlayer.img"), b"rw").unwrap();
+        assert_eq!(
+            recorded_restore_workspace(&run_dir, "sandbox-id").unwrap(),
+            Some(workspace.clone())
+        );
+
+        remove_restore_workspace(&run_dir, Some(&workspace)).unwrap();
+        assert!(!workspace.exists());
+        assert_eq!(
+            recorded_restore_workspace(&run_dir, "sandbox-id").unwrap(),
+            None
+        );
+        remove_restore_workspace(&run_dir, None).unwrap();
+    }
+
+    #[test]
+    fn restore_workspace_record_rejects_unexpected_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let run_dir = root.path().join("run/sandbox-id");
+        fs::create_dir_all(&run_dir).unwrap();
+        for recorded in [
+            "relative/.restore/sandbox-id",
+            "/var/lib/kata/snapshots/.restore/other-id",
+            "/var/lib/kata/snapshots/sandbox-id",
+            "/var/lib/kata/snapshots/.restore/../.restore/sandbox-id",
+            "/",
+        ] {
+            fs::write(run_dir.join(RESTORE_WORKSPACE_RECORD), recorded).unwrap();
+            assert!(
+                recorded_restore_workspace(&run_dir, "sandbox-id").is_err(),
+                "accepted {}",
+                recorded
+            );
+        }
+    }
+
+    #[test]
+    fn restore_source_rejects_paths_in_snapshot_name() {
+        let snapshot_root = tempfile::tempdir().unwrap();
+
+        for snapshot_name in [
+            "",
+            ".",
+            "..",
+            "../busybox-kata",
+            "nested/busybox-kata",
+            "/tmp/busybox-kata",
+            RESTORE_WORKSPACE_DIR,
+        ] {
+            assert!(restore_source_from_annotations(
+                &snapshot_annotations(snapshot_name),
+                snapshot_root.path(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn restore_source_rejects_unsafe_root_entries() {
+        let snapshot_root = tempfile::tempdir().unwrap();
+        let annotations = snapshot_annotations("busybox-kata");
+
+        assert!(restore_source_from_annotations(&annotations, Path::new("relative/root")).is_err());
+
+        fs::write(
+            snapshot_root.path().join("busybox-kata"),
+            b"not a directory",
+        )
+        .unwrap();
+        assert!(restore_source_from_annotations(&annotations, snapshot_root.path()).is_err());
+
+        fs::remove_file(snapshot_root.path().join("busybox-kata")).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), snapshot_root.path().join("busybox-kata"))
+            .unwrap();
+        assert!(restore_source_from_annotations(&annotations, snapshot_root.path()).is_err());
+    }
+
+    fn write_restore_fixture(root: &Path) -> SnapshotManifest {
+        let clh = root.join("clh");
+        let container = root.join("containers/source");
+        fs::create_dir_all(&clh).unwrap();
+        fs::create_dir_all(&container).unwrap();
+        let readonly = container.join("rootfs.vmdk");
+        let writable = container.join("rwlayer.img");
+        fs::write(&readonly, b"descriptor").unwrap();
+        fs::write(&writable, b"writable").unwrap();
+        fs::write(clh.join("state.json"), b"state").unwrap();
+        fs::write(clh.join("memory-ranges"), b"memory").unwrap();
+        fs::write(root.join("runtime-state.json"), b"runtime").unwrap();
+        fs::write(
+            clh.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "memory": {"size": 1},
+                "disks": [
+                    {"id": "ro", "path": readonly.display().to_string()},
+                    {"id": "rw", "path": writable.display().to_string()}
+                ],
+                "net": [{"id": "net0", "num_queues": 2}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let file_paths = [
+            "clh/config.json",
+            "clh/state.json",
+            "clh/memory-ranges",
+            "runtime-state.json",
+            "containers/source/rootfs.vmdk",
+            "containers/source/rwlayer.img",
+        ];
+        SnapshotManifest {
+            runtime_version: TEST_PACKAGE_VERSION.to_string(),
+            format_version: SNAPSHOT_MANIFEST_FORMAT_VERSION,
+            hypervisor: "cloud-hypervisor".to_string(),
+            source_sandbox_id: "source".to_string(),
+            agent_transport: SnapshotAgentTransportManifest {
+                contract_version: 1,
+                state: "disconnected-listening".to_string(),
+                server_port: 1024,
+                log_port: 1025,
+            },
+            live_containers: vec![SnapshotLiveContainerManifest {
+                cri_name: "POD".to_string(),
+                source_host_id: "source".to_string(),
+                snapshot_guest_id: "source".to_string(),
+                oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
+                oci_identity_sha256: format!("sha256:{}", "1".repeat(64)),
+                node_local_mounts: Vec::new(),
+                readonly_disk_id: "ro".to_string(),
+                readonly_disk: "containers/source/rootfs.vmdk".to_string(),
+                writable_disk_id: Some("rw".to_string()),
+                writable_disk: Some("containers/source/rwlayer.img".to_string()),
+            }],
+            completed_containers: Vec::new(),
+            files: file_paths
+                .iter()
+                .map(|path| SnapshotFileManifest {
+                    path: (*path).to_string(),
+                    size: fs::metadata(root.join(path)).unwrap().len(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn agent_transport_contract_is_required_in_manifest() {
+        let manifest = SnapshotManifest {
+            runtime_version: TEST_PACKAGE_VERSION.to_string(),
+            format_version: SNAPSHOT_MANIFEST_FORMAT_VERSION,
+            hypervisor: "cloud-hypervisor".to_string(),
+            source_sandbox_id: "sandbox".to_string(),
+            agent_transport: SnapshotAgentTransportManifest {
+                contract_version: 1,
+                state: "disconnected-listening".to_string(),
+                server_port: 1024,
+                log_port: 1025,
+            },
+            live_containers: Vec::new(),
+            completed_containers: Vec::new(),
+            files: Vec::new(),
+        };
+
+        let value = serde_json::to_value(manifest).unwrap();
+        assert_eq!(value["runtime_version"], TEST_PACKAGE_VERSION);
+        assert_eq!(value["format_version"], SNAPSHOT_MANIFEST_FORMAT_VERSION);
+        assert_eq!(value["agent_transport"]["contract_version"], 1);
+        assert_eq!(value["agent_transport"]["state"], "disconnected-listening");
+        assert_eq!(value["agent_transport"]["server_port"], 1024);
+        assert_eq!(value["agent_transport"]["log_port"], 1025);
+    }
+
+    #[test]
+    fn manifest_separates_live_and_completed_containers_without_payload_hashes() {
+        let manifest = SnapshotManifest {
+            runtime_version: TEST_PACKAGE_VERSION.to_string(),
+            format_version: SNAPSHOT_MANIFEST_FORMAT_VERSION,
+            hypervisor: "cloud-hypervisor".to_string(),
+            source_sandbox_id: "sandbox".to_string(),
+            agent_transport: SnapshotAgentTransportManifest {
+                contract_version: 1,
+                state: "disconnected-listening".to_string(),
+                server_port: 1024,
+                log_port: 1025,
+            },
+            live_containers: vec![SnapshotLiveContainerManifest {
+                cri_name: "app".to_string(),
+                source_host_id: "host-app".to_string(),
+                snapshot_guest_id: "guest-app".to_string(),
+                oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
+                oci_identity_sha256: format!("sha256:{}", "2".repeat(64)),
+                node_local_mounts: Vec::new(),
+                readonly_disk_id: "app-ro".to_string(),
+                readonly_disk: "containers/host-app/rootfs.vmdk".to_string(),
+                writable_disk_id: None,
+                writable_disk: None,
+            }],
+            completed_containers: vec![SnapshotCompletedContainerManifest {
+                cri_name: "setup".to_string(),
+                exit_code: 0,
+                oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
+                oci_identity_sha256: format!("sha256:{}", "3".repeat(64)),
+            }],
+            files: vec![SnapshotFileManifest {
+                path: "clh/state.json".to_string(),
+                size: 42,
+            }],
+        };
+
+        let value = serde_json::to_value(manifest).unwrap();
+        assert!(value.get("containers").is_none());
+        assert_eq!(value["live_containers"][0]["cri_name"], "app");
+        assert_eq!(value["completed_containers"][0]["cri_name"], "setup");
+        assert_eq!(value["completed_containers"][0]["exit_code"], 0);
+        assert!(value["files"][0].get("sha256").is_none());
+    }
+
+    #[test]
+    fn disk_id_requires_one_matching_config_entry() {
+        let config = serde_json::json!({
+            "disks": [
+                {"id": "app-ro", "path": "/snapshot/containers/app/rootfs.vmdk"},
+                {"id": "app-rw", "path": "/snapshot/containers/app/rwlayer.img"}
+            ]
+        });
+
+        assert_eq!(
+            snapshot_disk_id(&config, Path::new("/snapshot/containers/app/rootfs.vmdk")).unwrap(),
+            "app-ro"
+        );
+        assert!(snapshot_disk_id(&config, Path::new("/snapshot/missing.img")).is_err());
+
+        let duplicate = serde_json::json!({
+            "disks": [
+                {"id": "first", "path": "/snapshot/disk.img"},
+                {"id": "second", "path": "/snapshot/disk.img"}
+            ]
+        });
+        assert!(snapshot_disk_id(&duplicate, Path::new("/snapshot/disk.img")).is_err());
+    }
+
+    #[test]
+    fn restore_manifest_requires_disk_ids_and_declared_files() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let manifest = write_restore_fixture(snapshot.path());
+        fs::write(
+            snapshot.path().join(SNAPSHOT_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).unwrap();
+        assert_eq!(loaded.live_containers[0].readonly_disk_id, "ro");
+
+        let mut invalid = manifest;
+        invalid.live_containers[0].readonly_disk_id.clear();
+        fs::write(
+            snapshot.path().join(SNAPSHOT_MANIFEST_FILE),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        assert!(load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).is_err());
+    }
+
+    #[test]
+    fn restore_manifest_dispatches_versions_before_full_parse() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let manifest_path = snapshot.path().join(SNAPSHOT_MANIFEST_FILE);
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&serde_json::json!({
+                "runtime_version": "incompatible-runtime-version",
+                "format_version": "invalid"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "snapshot Kata runtime version mismatch: snapshot version incompatible-runtime-version, current version {}",
+                TEST_PACKAGE_VERSION
+            )
+        );
+
+        fs::write(
+            manifest_path,
+            serde_json::to_vec(&serde_json::json!({
+                "runtime_version": TEST_PACKAGE_VERSION,
+                "format_version": SNAPSHOT_MANIFEST_FORMAT_VERSION + 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = load_restore_manifest(snapshot.path(), TEST_PACKAGE_VERSION).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unsupported snapshot manifest format version {}; supported version is {}",
+                SNAPSHOT_MANIFEST_FORMAT_VERSION + 1,
+                SNAPSHOT_MANIFEST_FORMAT_VERSION
+            )
+        );
+    }
+
+    #[test]
+    fn prepare_restore_source_clones_writable_and_rewrites_by_id() {
+        let snapshot_root = tempfile::tempdir().unwrap();
+        let snapshot = snapshot_root.path().join("source-snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let manifest = write_restore_fixture(&snapshot);
+        let private_dir = private_restore_dir(snapshot_root.path(), "target-sandbox");
+        let restore_source = prepare_restore_source(&snapshot, &private_dir, &manifest).unwrap();
+
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(restore_source.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["disks"][0]["path"],
+            snapshot
+                .join("containers/source/rootfs.vmdk")
+                .display()
+                .to_string()
+        );
+        let private_writable = private_dir.join("containers/source/rwlayer.img");
+        assert_eq!(
+            config["disks"][1]["path"],
+            private_writable.display().to_string()
+        );
+        assert_eq!(config["disks"][1]["sparse"], true);
+        assert_eq!(
+            fs::metadata(&private_writable)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(restore_source.join("config.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(private_writable).unwrap(), b"writable");
+    }
+
+    #[test]
+    fn shared_readonly_disk_restores_once_for_multiple_containers() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let private_parent = tempfile::tempdir().unwrap();
+        let mut manifest = write_restore_fixture(snapshot.path());
+        let app_directory = snapshot.path().join("containers/source-app");
+        fs::create_dir_all(&app_directory).unwrap();
+        let app_writable = app_directory.join("rwlayer.img");
+        fs::write(&app_writable, b"app-writable").unwrap();
+
+        let config_path = snapshot.path().join("clh/config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["disks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "app-rw",
+                "path": app_writable.display().to_string()
+            }));
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        manifest
+            .live_containers
+            .push(SnapshotLiveContainerManifest {
+                cri_name: "app".to_string(),
+                source_host_id: "source-app".to_string(),
+                snapshot_guest_id: "guest-app".to_string(),
+                oci_identity_version: crate::restore::OCI_IDENTITY_VERSION,
+                oci_identity_sha256: format!("sha256:{}", "2".repeat(64)),
+                node_local_mounts: Vec::new(),
+                readonly_disk_id: "ro".to_string(),
+                readonly_disk: "containers/source/rootfs.vmdk".to_string(),
+                writable_disk_id: Some("app-rw".to_string()),
+                writable_disk: Some("containers/source-app/rwlayer.img".to_string()),
+            });
+        manifest.files.push(SnapshotFileManifest {
+            path: "containers/source-app/rwlayer.img".to_string(),
+            size: fs::metadata(&app_writable).unwrap().len(),
+        });
+
+        let private_dir = private_parent.path().join("restore");
+        let restore_source =
+            prepare_restore_source(snapshot.path(), &private_dir, &manifest).unwrap();
+        let restored_config: serde_json::Value =
+            serde_json::from_slice(&fs::read(restore_source.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            restored_config["disks"][0]["path"],
+            snapshot
+                .path()
+                .join("containers/source/rootfs.vmdk")
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            restored_config["disks"][2]["path"],
+            private_dir
+                .join("containers/source-app/rwlayer.img")
+                .display()
+                .to_string()
+        );
+        assert_eq!(restored_config["disks"][1]["sparse"], true);
+        assert_eq!(restored_config["disks"][2]["sparse"], true);
+
+        let rootfs_configs =
+            restored_rootfs_configs(snapshot.path(), &private_dir, &manifest).unwrap();
+        let shared_readonly = snapshot.path().join("containers/source/rootfs.vmdk");
+        assert_eq!(rootfs_configs.len(), 2);
+        for rootfs in &rootfs_configs {
+            assert_eq!(rootfs.readonly_disk, shared_readonly);
+            assert!(rootfs.files.contains(&shared_readonly));
+        }
+        let app = rootfs_configs
+            .iter()
+            .find(|rootfs| rootfs.cri_name == "app")
+            .unwrap();
+        let private_app_writable = private_dir.join("containers/source-app/rwlayer.img");
+        assert_eq!(app.writable_disk.as_ref(), Some(&private_app_writable));
+        assert!(app.files.contains(&private_app_writable));
+        assert!(!app
+            .files
+            .contains(&private_dir.join("containers/source/rwlayer.img")));
+    }
+}
+
 pub struct SandboxRestoreArgs {
     pub sid: String,
+    pub package_version: String,
     pub toml_config: TomlConfig,
     pub sender: Sender<Message>,
 }
@@ -186,6 +1382,7 @@ async fn wait_sandbox_exit(exit_notify_tx: &watch::Sender<bool>) -> Result<()> {
 #[derive(Clone)]
 pub struct VirtSandbox {
     sid: String,
+    package_version: String,
     msg_sender: Arc<Mutex<Sender<Message>>>,
     inner: Arc<RwLock<SandboxInner>>,
     resource_manager: Arc<ResourceManager>,
@@ -198,6 +1395,7 @@ pub struct VirtSandbox {
     factory: Option<Factory>,
     cancel_token: CancellationToken,
     oom_notifier: Arc<CrioOomNotifier>,
+    restore_context: Arc<RestoreContext>,
     // Held for the whole teardown, so a second caller waits instead of racing.
     stopping: Arc<Mutex<()>>,
     // One network rescan at a time: every container start triggers one, and
@@ -415,7 +1613,63 @@ impl std::fmt::Debug for VirtSandbox {
 }
 
 impl VirtSandbox {
-    pub async fn new(
+    fn start_oom_watcher(&self) {
+        let agent = self.agent.clone();
+        let sender = self.msg_sender.clone();
+        let cancel_token = self.cancel_token.clone();
+        let restore_context = self.restore_context.clone();
+        let oom_notifier = self.oom_notifier.clone();
+
+        info!(sl!(), "oom watcher start");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => {
+                        info!(sl!(), "oom watcher cancelled, sandbox is stopping");
+                        break;
+                    }
+                    res = agent.get_oom_event(agent::Empty::new()) => {
+                        match res.context("get oom event") {
+                            Ok(resp) => {
+                                let guest_id = GuestContainerId::new(resp.container_id);
+                                // The guest reports its stable captured ID;
+                                // containerd expects this generation's host ID.
+                                let cid = restore_context
+                                    .resolve_host_id(&guest_id)
+                                    .await
+                                    .unwrap_or_else(|| HostContainerId::new(guest_id.as_str()));
+                                warn!(sl!(), "send oom event for container {}", &cid);
+                                // CRI-O reads a file rather than the event below.
+                                oom_notifier.notify(cid.as_str()).await;
+                                let event = TaskOOM {
+                                    container_id: cid.as_str().to_string(),
+                                    ..Default::default()
+                                };
+                                let msg = Message::new(Action::Event(Arc::new(event)));
+                                let lock_sender = sender.lock().await;
+                                if let Err(err) = lock_sender.send(msg).await.context("send event") {
+                                    error!(
+                                        sl!(),
+                                        "failed to send oom event for {} error {:?}", cid, err
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if is_normal_oom_shutdown_error(&err) {
+                                    info!(sl!(), "oom watcher exit on sandbox shutdown: {:?}", err);
+                                    break;
+                                }
+                                warn!(sl!(), "failed to get oom event error {:?}", err);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new(
         sid: &str,
         msg_sender: Sender<Message>,
         agent: Arc<dyn Agent>,
@@ -423,6 +1677,7 @@ impl VirtSandbox {
         resource_manager: Arc<ResourceManager>,
         sandbox_config: SandboxConfig,
         factory: Factory,
+        restore_context: Arc<RestoreContext>,
     ) -> Result<Self> {
         let config = resource_manager.config().await;
         let keep_abnormal = config.runtime.keep_abnormal;
@@ -430,6 +1685,7 @@ impl VirtSandbox {
         let cancel_token = CancellationToken::new();
         Ok(Self {
             sid: sid.to_string(),
+            package_version: sandbox_config.package_version.clone(),
             msg_sender: Arc::new(Mutex::new(msg_sender)),
             inner: Arc::new(RwLock::new(SandboxInner::new())),
             agent,
@@ -455,6 +1711,7 @@ impl VirtSandbox {
             vmm_exit_confirmed: CancellationToken::new(),
             vmm_process: Arc::new(RwLock::new(None)),
             restored_keep_abnormal: None,
+            restore_context,
         })
     }
 
@@ -475,6 +1732,364 @@ impl VirtSandbox {
 
     pub fn get_hypervisor(&self) -> Arc<dyn Hypervisor> {
         self.hypervisor.clone()
+    }
+
+    async fn start_restore_if_requested(
+        &self,
+        sandbox_config: &SandboxConfig,
+        inner: &mut SandboxInner,
+    ) -> Result<bool> {
+        let runtime_config = self.resource_manager.config().await;
+        let Some(snapshot_dir) = restore_source_from_annotations(
+            &sandbox_config.annotations,
+            Path::new(&runtime_config.runtime.snapshot_root),
+        )?
+        else {
+            return Ok(false);
+        };
+        if sandbox_config.hooks.is_some() {
+            return Err(anyhow!(
+                "sandbox OCI hooks are not supported for snapshot restore"
+            ));
+        }
+        if runtime_config.runtime.hypervisor_name != HYPERVISOR_NAME_CH {
+            return Err(anyhow!(
+                "snapshot restore requires cloud-hypervisor, configured {}",
+                runtime_config.runtime.hypervisor_name
+            ));
+        }
+
+        let manifest = load_restore_manifest(&snapshot_dir, &self.package_version)?;
+        let saved_network = saved_restore_network(&snapshot_dir)?;
+        let live_slots = manifest
+            .live_containers
+            .iter()
+            .map(|container| RestoreLiveSlot {
+                cri_name: container.cri_name.clone(),
+                guest_id: GuestContainerId::new(&container.snapshot_guest_id),
+                identity: RestoreIdentity {
+                    oci_identity_version: container.oci_identity_version,
+                    oci_identity_sha256: container.oci_identity_sha256.clone(),
+                },
+                node_local_mounts: container
+                    .node_local_mounts
+                    .iter()
+                    .map(|mount| RestoreGuestMount {
+                        destination: mount.destination.clone(),
+                        guest_source: mount.guest_source.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let completed_slots = manifest
+            .completed_containers
+            .iter()
+            .map(|container| RestoreCompletedSlot {
+                cri_name: container.cri_name.clone(),
+                exit_code: container.exit_code,
+                identity: RestoreIdentity {
+                    oci_identity_version: container.oci_identity_version,
+                    oci_identity_sha256: container.oci_identity_sha256.clone(),
+                },
+            })
+            .collect();
+        let private_dir =
+            private_restore_dir(Path::new(&runtime_config.runtime.snapshot_root), &self.sid);
+        let run_dir = sandbox_run_dir(&self.sid)?;
+        self.restore_context
+            .begin(&manifest.source_sandbox_id, live_slots, completed_slots)
+            .await?;
+        let result: Result<()> = async {
+            record_restore_workspace(&run_dir, &private_dir)?;
+            let restore_source = prepare_restore_source(&snapshot_dir, &private_dir, &manifest)?;
+            self.resource_manager
+                .register_restored_rootfs(restored_rootfs_configs(
+                    &snapshot_dir,
+                    &private_dir,
+                    &manifest,
+                )?)
+                .await
+                .context("register restored rootfs graph")?;
+            let selinux_label = load_oci_spec().ok().and_then(|spec| {
+                spec.process()
+                    .as_ref()
+                    .and_then(|process| process.selinux_label().clone())
+            });
+            self.hypervisor
+                .prepare_vm(
+                    &self.sid,
+                    sandbox_config.network_env.netns.clone(),
+                    &sandbox_config.annotations,
+                    selinux_label,
+                )
+                .await
+                .context("prepare restored VM")?;
+            let target_network = self
+                .prepare_network_resource(&sandbox_config.network_env)
+                .await?
+                .ok_or_else(|| anyhow!("target network is required for snapshot restore"))?;
+            let target_network = match target_network {
+                ResourceConfig::Network(network) => network,
+                _ => unreachable!(),
+            };
+            let restore_network = self
+                .resource_manager
+                .prepare_restore_network(
+                    target_network,
+                    saved_network.id,
+                    saved_network.tap_queue_count,
+                )
+                .await
+                .context("prepare fenced restore network")?;
+            let hypervisor_config = self.hypervisor.hypervisor_config().await;
+            if hypervisor_config.memory_info.enable_virtio_mem
+                && hypervisor_config.memory_info.memory_restore_mode
+                    == MemoryRestoreMode::CopyOnWrite
+            {
+                return Err(anyhow!(
+                    "copy-on-write snapshot restore is incompatible with virtio-mem"
+                ));
+            }
+            inner.vmm_start_attempted = true;
+            let restored = self
+                .hypervisor
+                .restore_vm(RestoreVmRequest {
+                    snapshot_dir: restore_source,
+                    memory_restore_mode: hypervisor_config.memory_info.memory_restore_mode,
+                    network: vec![restore_network],
+                    timeout_secs: VMM_START_TIMEOUT_SECS,
+                })
+                .await
+                .context("restore workload VM paused");
+            // As in start(): stop() needs the VMM identity to confirm its exit.
+            self.remember_vmm_process().await;
+            restored?;
+            self.restore_context.prepared_paused().await?;
+            inner.created_at = Some(SystemTime::now());
+            self.save()
+                .await
+                .context("persist paused restored sandbox")?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.restore_context.fail().await;
+            if let Err(stop_error) = self.hypervisor.stop_vm().await {
+                return Err(error.context(format!(
+                    "failed to stop restored VMM; preserving private restore storage: {stop_error:#}"
+                )));
+            }
+            let _ = self.resource_manager.cleanup().await;
+            let _ = remove_restore_workspace(&run_dir, Some(&private_dir));
+            return Err(error);
+        }
+
+        let sandbox = self.clone();
+        tokio::spawn(async move {
+            sandbox
+                .finish_vm_exit(sandbox.hypervisor.wait_vm().await)
+                .await;
+        });
+        info!(
+            sl!(),
+            "restored workload VM is paused and awaiting sandbox start"
+        );
+        Ok(true)
+    }
+
+    async fn activate_restore_transaction(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        target_id: &str,
+    ) -> Result<bool> {
+        let _activation_guard = self.restore_context.activation_guard().await;
+        if !self
+            .restore_context
+            .begin_activation(&HostContainerId::new(target_id))
+            .await?
+        {
+            return Ok(false);
+        }
+        if !self.restore_context.needs_activation().await {
+            return Ok(true);
+        }
+
+        let result: Result<()> = async {
+            self.hypervisor
+                .resume_vm()
+                .await
+                .context("resume restored VM")?;
+            let address = self
+                .hypervisor
+                .get_agent_socket()
+                .await
+                .context("get restored agent socket")?;
+            self.agent
+                .start(&address)
+                .await
+                .context("dial restored agent")?;
+            self.agent
+                .check(agent::CheckRequest::new(""))
+                .await
+                .context("health-check restored agent")?;
+
+            self.agent
+                .reseed_random_dev(agent::ReseedRandomDevRequest {
+                    data: kata_sys_util::rand::RandomBytes::new(512).bytes,
+                })
+                .await
+                .context("reseed restored guest RNG")?;
+            let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            self.agent
+                .set_guest_date_time(agent::SetGuestDateTimeRequest {
+                    sec: now.as_secs() as i64,
+                    usec: now.subsec_micros() as i64,
+                })
+                .await
+                .context("synchronize restored guest time")?;
+
+            let hostname = self
+                .sandbox_config
+                .as_ref()
+                .map(|config| config.hostname.clone())
+                .unwrap_or_default();
+            if !hostname.is_empty() {
+                self.agent
+                    .set_hostname(agent::SetHostnameRequest { hostname })
+                    .await
+                    .context("replace restored guest hostname")?;
+            }
+
+            let before = self.agent.list_interfaces(agent::Empty::new()).await?;
+            let source_interfaces = before
+                .interfaces
+                .into_iter()
+                .filter(|interface| interface.name != "lo")
+                .collect::<Vec<_>>();
+            if source_interfaces.len() != 1 {
+                return Err(anyhow!(
+                    "restored guest has {} non-loopback interfaces",
+                    source_interfaces.len()
+                ));
+            }
+            let source = &source_interfaces[0];
+            let source_addresses = source
+                .ip_addresses
+                .iter()
+                .map(|address| format!("{}/{}", address.address, address.mask))
+                .collect::<HashSet<_>>();
+            let (mut target, mut routes) =
+                self.resource_manager.restore_network_identity().await?;
+            let target_interface_name = target.name.clone();
+            target.name = source.name.clone();
+            target.device = source.name.clone();
+            let target_addresses = target
+                .ip_addresses
+                .iter()
+                .map(|address| format!("{}/{}", address.address, address.mask))
+                .collect::<HashSet<_>>();
+            self.agent
+                .update_interface(agent::UpdateInterfaceRequest {
+                    interface: Some(target.clone()),
+                })
+                .await
+                .context("replace restored guest interface")?;
+            for route in &mut routes {
+                if route.device == target_interface_name {
+                    route.device = source.name.clone();
+                }
+            }
+            if !routes.is_empty() {
+                self.agent
+                    .update_routes(agent::UpdateRoutesRequest {
+                        route: Some(agent::Routes { routes }),
+                    })
+                    .await
+                    .context("install restored guest routes")?;
+            }
+            let after = self.agent.list_interfaces(agent::Empty::new()).await?;
+            let restored = after
+                .interfaces
+                .iter()
+                .find(|interface| interface.name == source.name)
+                .ok_or_else(|| anyhow!("restored guest interface disappeared"))?;
+            if !restored.hw_addr.eq_ignore_ascii_case(&target.hw_addr) {
+                return Err(anyhow!("restored guest interface MAC verification failed"));
+            }
+            let restored_addresses = restored
+                .ip_addresses
+                .iter()
+                .map(|address| format!("{}/{}", address.address, address.mask))
+                .collect::<HashSet<_>>();
+            if !target_addresses.is_subset(&restored_addresses)
+                || source_addresses
+                    .difference(&target_addresses)
+                    .any(|address| restored_addresses.contains(address))
+            {
+                return Err(anyhow!(
+                    "restored guest address verification failed: source {source_addresses:?}, target {target_addresses:?}, restored {restored_addresses:?}"
+                ));
+            }
+            // Do not release fenced traffic until readback proves target
+            // identity is present and every source-only address is gone.
+            self.resource_manager
+                .activate_restore_network()
+                .await
+                .context("activate restored network")?;
+
+            let pause_guest_id = self.restore_context.source_pause_guest_id().await?;
+            if let Some(target_pause_id) = self.restore_context.target_pause_id().await {
+                container_manager
+                    .prepare_restored_container(&target_pause_id, &pause_guest_id)
+                    .await
+                    .context("prepare restored pause I/O and waiter")?;
+            }
+            self.agent
+                .resume_container(agent::ContainerID {
+                    container_id: pause_guest_id.into_string(),
+                })
+                .await
+                .context("resume restored pause container")?;
+            if let Some(target_pause_id) = self.restore_context.target_pause_id().await {
+                container_manager
+                    .mark_restored_container_running(&target_pause_id)
+                    .await
+                    .context("mark restored pause running")?;
+            }
+            self.start_oom_watcher();
+            let sandbox = self.clone();
+            // Same failure handling as a cold-booted sandbox in start().
+            self.monitor
+                .start(&self.sid, self.agent.clone(), move || async move {
+                    sandbox
+                        .record_stop(UNKNOWN_EXIT_STATUS as u32, SystemTime::now(), false)
+                        .await;
+                    if let Err(e) = sandbox.stop().await {
+                        error!(sl!(), "failed to stop sandbox: {:?}", e);
+                    }
+                    sandbox.vmm_exit_confirmed.is_cancelled()
+                });
+            self.restore_context.activate().await?;
+            self.inner.write().await.state = SandboxState::Running;
+            self.save().await.context("persist active restored sandbox")?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            self.restore_context.fail().await;
+            let _ = self.agent.disconnect().await;
+            if let Err(stop_error) = self.hypervisor.stop_vm().await {
+                return Err(error.context(format!(
+                    "failed to stop restored VMM after activation error: {stop_error:#}"
+                )));
+            }
+            let _ = self.resource_manager.cleanup().await;
+            cleanup_restore_workspace(&self.sid)
+                .context("remove private restore storage after activation error")?;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     async fn remember_vmm_process(&self) {
@@ -1101,8 +2716,12 @@ impl VirtSandbox {
     }
 
     /// Reseeds a template-restored guest's RNG, which clones share with the snapshot.
-    async fn reseed_rng(agent: &dyn Agent, config: &HypervisorConfig) -> Result<()> {
-        if !config.vm_template.boot_from_template {
+    async fn reseed_rng(
+        agent: &dyn Agent,
+        config: &HypervisorConfig,
+        boot_from_template: bool,
+    ) -> Result<()> {
+        if !boot_from_template {
             return Ok(());
         }
         if config.security_info.confidential_guest {
@@ -1123,8 +2742,8 @@ impl VirtSandbox {
     }
 
     /// Sets a template-restored guest's clock, which stops while the template is paused.
-    async fn sync_time(agent: &dyn Agent, config: &HypervisorConfig) -> Result<()> {
-        if !config.vm_template.boot_from_template {
+    async fn sync_time(agent: &dyn Agent, boot_from_template: bool) -> Result<()> {
+        if !boot_from_template {
             return Ok(());
         }
         let now = SystemTime::now()
@@ -1198,6 +2817,23 @@ impl VirtSandbox {
             return Ok(None);
         }
 
+        #[cfg(feature = "openvmm")]
+        if self.resource_manager.config().await.runtime.hypervisor_name == HYPERVISOR_NAME_OPENVMM
+            && snp_igvm_enabled(hypervisor_config)?
+        {
+            // available_guest_protection probes KVM, not MSHV. OpenVMM validates
+            // SNP support at launch and obtains the firmware layout from IGVM.
+            return Ok(Some(ProtectionDeviceConfig::SevSnp(SevSnpConfig {
+                is_snp: true,
+                // Placeholders for KVM/QEMU fields unused by OpenVMM.
+                cbitpos: 0,
+                phys_addr_reduction: 0,
+                // No separate firmware file is needed for IGVM boot.
+                firmware: String::new(),
+                host_data: init_data,
+            })));
+        }
+
         let available_protection = available_guest_protection()?;
         info!(
             sl!(),
@@ -1220,7 +2856,7 @@ impl VirtSandbox {
             }
             GuestProtection::Snp(details) => {
                 if hypervisor_config.boot_info.firmware.is_empty() {
-                    return Err(anyhow!("SEV-SNP protection requires a path to firmaware"));
+                    return Err(anyhow!("SEV-SNP protection requires a path to firmware"));
                 }
 
                 // If we got here SEV-SNP is available.  However, if
@@ -1304,23 +2940,32 @@ impl VirtSandbox {
             return Ok(None);
         }
         debug!(sl!(), "Init Data Content String: {:?}", &initdata);
-        let available_protection = available_guest_protection()?;
-        info!(
-            sl!(),
-            "sandbox: available protection: {:?}", available_protection
-        );
-        let initdata_digest = match available_protection {
-            GuestProtection::Tdx => calculate_initdata_digest(&initdata, ProtectedPlatform::Tdx)?,
-            GuestProtection::Snp(_details) => {
-                calculate_initdata_digest(&initdata, ProtectedPlatform::Snp)?
+        // available_guest_protection probes KVM, not MSHV. Use the configured
+        // OpenVMM SNP mode to select the digest format for HOST_DATA.
+        #[cfg(feature = "openvmm")]
+        let is_openvmm_snp = self.resource_manager.config().await.runtime.hypervisor_name
+            == HYPERVISOR_NAME_OPENVMM
+            && snp_igvm_enabled(hypervisor_config)?;
+        #[cfg(not(feature = "openvmm"))]
+        let is_openvmm_snp = false;
+        let platform = if is_openvmm_snp {
+            ProtectedPlatform::Snp
+        } else {
+            let available_protection = available_guest_protection()?;
+            info!(
+                sl!(),
+                "sandbox: available protection: {:?}", available_protection
+            );
+            match available_protection {
+                GuestProtection::Tdx => ProtectedPlatform::Tdx,
+                GuestProtection::Snp(_) => ProtectedPlatform::Snp,
+                GuestProtection::Se => ProtectedPlatform::Se,
+                GuestProtection::NoProtection => ProtectedPlatform::NoProtection,
+                // TODO: there's more `GuestProtection` types to be supported.
+                _ => return Ok(None),
             }
-            GuestProtection::Se => calculate_initdata_digest(&initdata, ProtectedPlatform::Se)?,
-            GuestProtection::NoProtection => {
-                calculate_initdata_digest(&initdata, ProtectedPlatform::NoProtection)?
-            }
-            // TODO: there's more `GuestProtection` types to be supported.
-            _ => return Ok(None),
         };
+        let initdata_digest = calculate_initdata_digest(&initdata, platform)?;
         info!(sl!(), "initdata  digest {:?}", &initdata_digest);
 
         // initdata within compressed rawblock
@@ -1470,6 +3115,388 @@ impl VirtSandbox {
             network_created: false,
         })
     }
+
+    async fn create_portable_snapshot(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        destination: &Path,
+    ) -> Result<()> {
+        if !destination.is_absolute() || destination == Path::new("/") {
+            return Err(anyhow!(
+                "snapshot destination must be absolute and non-root"
+            ));
+        }
+        if destination
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+        {
+            return Err(anyhow!("snapshot destination must be lexically clean"));
+        }
+        if destination.exists() {
+            return Err(anyhow!(
+                "snapshot destination already exists: {}",
+                destination.display()
+            ));
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| anyhow!("snapshot destination has no parent"))?;
+        let canonical_parent = parent
+            .canonicalize()
+            .with_context(|| format!("snapshot parent must already exist: {}", parent.display()))?;
+        if canonical_parent != parent {
+            return Err(anyhow!(
+                "snapshot parent contains a symlink or non-canonical component: {}",
+                parent.display()
+            ));
+        }
+        let file_name = destination
+            .file_name()
+            .ok_or_else(|| anyhow!("snapshot destination has no filename"))?
+            .to_string_lossy();
+        if file_name == RESTORE_WORKSPACE_DIR {
+            return Err(anyhow!(
+                "snapshot destination name {RESTORE_WORKSPACE_DIR} is reserved"
+            ));
+        }
+        // Keep an incomplete transaction invisible at the requested path. The
+        // sibling staging tree is renamed there only after source recovery.
+        let staging = parent.join(format!(".{file_name}.partial-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&staging)?;
+
+        let inventory = container_manager.snapshot_inventory().await?;
+        let runtime_config = self.resource_manager.config().await;
+        let snapshot_root = Path::new(&runtime_config.runtime.snapshot_root);
+        let active_host_ids = inventory
+            .live_containers
+            .iter()
+            .map(|container| container.host_id.clone())
+            .collect::<HashSet<_>>();
+        // These flags record completed stages so recovery reverses only work
+        // that actually happened.
+        let mut paused_containers = Vec::new();
+        let mut monitor_suspended = false;
+        let mut agent_disconnected = false;
+        let mut disconnect_token = None;
+        let mut vm_paused = false;
+        // Ordering is part of the snapshot protocol:
+        // 1. stop health RPCs and pause containers while the agent is reachable;
+        // 2. drain writes, so no new RPC can start;
+        // 3. pause the VM, then close the host side of the agent connections.
+        let operation: Result<Vec<resource::rootfs::RootfsSnapshotArtifacts>> = async {
+            self.monitor.suspend().await;
+            monitor_suspended = true;
+            for container in &inventory.live_containers {
+                let container_id = common::types::ContainerID::new(&container.host_id)?;
+                container_manager
+                    .pause_container(&container_id)
+                    .await
+                    .with_context(|| format!("pause container {}", container_id.container_id))?;
+                paused_containers.push(container_id);
+            }
+
+            let token = self
+                .agent
+                .prepare_disconnect()
+                .await
+                .context("prepare planned agent disconnect")?;
+            disconnect_token = Some(token);
+            agent_disconnected = true;
+
+            let pause_result = self.hypervisor.pause_vm().await.context("pause VM");
+            vm_paused = pause_result.is_ok();
+            // Disconnect even if the pause failed: recovery reconnects with
+            // the token, which requires the Disconnected state.
+            let disconnect_result = self
+                .agent
+                .disconnect()
+                .await
+                .context("disconnect source agent");
+            pause_result?;
+            disconnect_result?;
+
+            self.save().await.context("persist sandbox state")?;
+            let clh_staging = staging.join("clh");
+            fs::DirBuilder::new().mode(0o700).create(&clh_staging)?;
+            self.hypervisor
+                .save_vm(&clh_staging)
+                .await
+                .context("save VM snapshot")?;
+            let artifacts = self
+                .resource_manager
+                .snapshot_rootfs_artifacts(&staging, destination, &active_host_ids)
+                .await
+                .context("package rootfs snapshot artifacts")?;
+            resource::rootfs::snapshot::finalize_snapshot_config(
+                &clh_staging,
+                snapshot_root,
+                &artifacts,
+            )
+            .context("finalize snapshot config")?;
+
+            let persist_source = PathBuf::from(kata_types::prefix_with_rootless_dir(
+                kata_types::config::KATA_PATH,
+            ))
+            .join(&self.sid)
+            .join(persist::PERSIST_FILE);
+            if !persist_source.is_file() {
+                return Err(anyhow!(
+                    "runtime state is unavailable: {}",
+                    persist_source.display()
+                ));
+            }
+            let persist_destination = staging.join("runtime-state.json");
+            reflink_copy_0600(&persist_source, &persist_destination)?;
+            Ok(artifacts)
+        }
+        .await;
+
+        // Recover in the opposite dependency order. The VM must run before the
+        // agent can reconnect, and containers/monitor must remain paused until
+        // reconnectable RPCs have acquired the new healthy generation.
+        let mut recovery_error: Option<anyhow::Error> = None;
+        let mut vm_ready = !vm_paused;
+        if vm_paused {
+            match self.hypervisor.resume_vm().await.context("resume VM") {
+                Ok(()) => vm_ready = true,
+                Err(error) => recovery_error = Some(error),
+            }
+        }
+
+        let mut agent_ready = !agent_disconnected;
+        if agent_disconnected && vm_ready {
+            let reconnect_result: Result<()> = async {
+                let token = disconnect_token
+                    .ok_or_else(|| anyhow!("missing source agent disconnect token"))?;
+                let address = self
+                    .hypervisor
+                    .get_agent_socket()
+                    .await
+                    .context("get source agent socket")?;
+                self.agent
+                    .reconnect(&address, token)
+                    .await
+                    .context("reconnect source agent")?;
+                self.agent
+                    .check(agent::CheckRequest::new(""))
+                    .await
+                    .context("health-check reconnected source agent")?;
+                Ok(())
+            }
+            .await;
+            match reconnect_result {
+                Ok(()) => agent_ready = true,
+                Err(error) => {
+                    recovery_error = Some(match recovery_error {
+                        Some(previous) => previous.context(error.to_string()),
+                        None => error,
+                    });
+                }
+            }
+        }
+
+        if agent_ready {
+            for container_id in paused_containers.iter().rev() {
+                if let Err(error) = container_manager
+                    .resume_container(container_id)
+                    .await
+                    .with_context(|| format!("resume container {}", container_id.container_id))
+                {
+                    recovery_error = Some(match recovery_error {
+                        Some(previous) => previous.context(error.to_string()),
+                        None => error,
+                    });
+                }
+            }
+        }
+        if monitor_suspended && agent_ready {
+            self.monitor.resume();
+        }
+
+        // Never publish an artifact unless both capture and source recovery
+        // succeeded. A failed recovery is a failed snapshot transaction.
+        let artifacts = match (operation, recovery_error) {
+            (Ok(artifacts), None) => artifacts,
+            (Err(primary), None) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(primary);
+            }
+            (Ok(_), Some(recovery)) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(recovery);
+            }
+            (Err(primary), Some(recovery)) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(primary.context(format!("snapshot recovery failed: {recovery:#}")));
+            }
+        };
+
+        let agent_config = self.agent.agent_config().await;
+
+        let publication: Result<()> = (|| {
+            let clh_staging = staging.join("clh");
+            let mut file_paths = vec![
+                clh_staging.join("config.json"),
+                clh_staging.join("state.json"),
+                staging.join("runtime-state.json"),
+            ];
+            for optional in ["memory-ranges"] {
+                let path = clh_staging.join(optional);
+                if path.is_file() {
+                    file_paths.push(path);
+                }
+            }
+            for artifact in &artifacts {
+                file_paths.extend(artifact.files.iter().cloned());
+            }
+            file_paths.sort();
+            file_paths.dedup();
+            let files = file_paths
+                .iter()
+                .map(|path| snapshot_file_manifest(&staging, path))
+                .collect::<Result<Vec<_>>>()?;
+            let clh_config: serde_json::Value =
+                serde_json::from_slice(&fs::read(clh_staging.join("config.json"))?)
+                    .context("parse finalized snapshot config")?;
+            // Rootfs artifacts and live identity inventory are independently
+            // produced; current host ID is their common snapshot-generation key.
+            let identities_by_host = inventory
+                .live_containers
+                .iter()
+                .map(|container| (container.host_id.as_str(), container))
+                .collect::<HashMap<_, _>>();
+            let artifact_host_ids = artifacts
+                .iter()
+                .map(|artifact| artifact.source_host_id.as_str())
+                .collect::<HashSet<_>>();
+            let identity_host_ids = identities_by_host.keys().copied().collect::<HashSet<_>>();
+            if artifact_host_ids != identity_host_ids {
+                return Err(anyhow!(
+                    "snapshot live identity and rootfs ownership differ: missing storage {:?}, missing identity {:?}",
+                    identity_host_ids
+                        .difference(&artifact_host_ids)
+                        .collect::<Vec<_>>(),
+                    artifact_host_ids
+                        .difference(&identity_host_ids)
+                        .collect::<Vec<_>>()
+                ));
+            }
+            let live_containers = artifacts
+                .iter()
+                .map(|artifact| {
+                    let identity = identities_by_host
+                        .get(artifact.source_host_id.as_str())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "snapshot storage has no live identity for host container {}",
+                                artifact.source_host_id
+                            )
+                        })?;
+                    if identity.cri_name != artifact.cri_name {
+                        return Err(anyhow!(
+                            "snapshot identity name {} does not match storage name {}",
+                            identity.cri_name,
+                            artifact.cri_name
+                        ));
+                    }
+                    Ok(SnapshotLiveContainerManifest {
+                        cri_name: identity.cri_name.clone(),
+                        source_host_id: identity.host_id.clone(),
+                        snapshot_guest_id: identity.guest_id.clone(),
+                        oci_identity_version: identity.oci_identity_version,
+                        oci_identity_sha256: identity.oci_identity_sha256.clone(),
+                        node_local_mounts: identity
+                            .node_local_mounts
+                            .iter()
+                            .map(|mount| SnapshotMountManifest {
+                                destination: mount.destination.clone(),
+                                guest_source: mount.guest_source.clone(),
+                            })
+                            .collect(),
+                        readonly_disk_id: snapshot_disk_id(
+                            &clh_config,
+                            &artifact.readonly_disk.snapshot_path,
+                        )?,
+                        readonly_disk: relative_snapshot_path(
+                            destination,
+                            &artifact.readonly_disk.snapshot_path,
+                        )?,
+                        writable_disk_id: artifact
+                            .writable_disk
+                            .as_ref()
+                            .map(|disk| snapshot_disk_id(&clh_config, &disk.snapshot_path))
+                            .transpose()?,
+                        writable_disk: artifact
+                            .writable_disk
+                            .as_ref()
+                            .map(|disk| relative_snapshot_path(destination, &disk.snapshot_path))
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut container_names = HashSet::new();
+            for container in &live_containers {
+                if !container_names.insert(container.cri_name.as_str()) {
+                    return Err(anyhow!(
+                        "snapshot has duplicate live container name {}",
+                        container.cri_name
+                    ));
+                }
+            }
+            let completed_containers = inventory
+                .completed_containers
+                .iter()
+                .map(|container| {
+                    if !container_names.insert(container.cri_name.as_str()) {
+                        return Err(anyhow!(
+                            "snapshot container name {} is both live and completed",
+                            container.cri_name
+                        ));
+                    }
+                    Ok(SnapshotCompletedContainerManifest {
+                        cri_name: container.cri_name.clone(),
+                        exit_code: container.exit_code,
+                        oci_identity_version: container.oci_identity_version,
+                        oci_identity_sha256: container.oci_identity_sha256.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let manifest = SnapshotManifest {
+                runtime_version: self.package_version.clone(),
+                format_version: SNAPSHOT_MANIFEST_FORMAT_VERSION,
+                hypervisor: "cloud-hypervisor".to_string(),
+                source_sandbox_id: self.sid.clone(),
+                agent_transport: SnapshotAgentTransportManifest {
+                    contract_version: 1,
+                    state: "disconnected-listening".to_string(),
+                    server_port: agent_config.server_port,
+                    log_port: agent_config.log_port,
+                },
+                live_containers,
+                completed_containers,
+                files,
+            };
+            let manifest_path = staging.join("kata-snapshot.json");
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&manifest_path)?
+                .write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+            fs::rename(&staging, destination).with_context(|| {
+                format!(
+                    "publish snapshot {} to {}",
+                    staging.display(),
+                    destination.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if publication.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        publication
+    }
 }
 
 /// Collect VFIO character device nodes (e.g. /dev/vfio/devices/vfio0) that a CDI
@@ -1514,6 +3541,14 @@ impl Sandbox for VirtSandbox {
             warn!(sl!(), "sandbox is started");
             return Ok(());
         }
+        // Annotation-driven packaged restore supersedes factory cloning and
+        // cold boot. It returns with CLH paused for the sandbox-start barrier.
+        if self
+            .start_restore_if_requested(sandbox_config, &mut inner)
+            .await?
+        {
+            return Ok(());
+        }
         let selinux_label = load_oci_spec().ok().and_then(|spec| {
             spec.process()
                 .as_ref()
@@ -1548,7 +3583,32 @@ impl Sandbox for VirtSandbox {
 
         // start vm
         inner.vmm_start_attempted = true;
-        let started = self.hypervisor.start_vm(10_000).await.context("start vm");
+        // Factory clones restore through the generic hypervisor primitive;
+        // ordinary sandboxes cold boot.
+        let started = if self.is_factory_enabled() {
+            async {
+                let hypervisor_config = self.hypervisor.hypervisor_config().await;
+                self.hypervisor
+                    .restore_vm(RestoreVmRequest {
+                        snapshot_dir: PathBuf::from(&hypervisor_config.factory.template_path),
+                        memory_restore_mode: hypervisor_config.memory_info.memory_restore_mode,
+                        network: Vec::new(),
+                        timeout_secs: VMM_START_TIMEOUT_SECS,
+                    })
+                    .await
+                    .context("restore factory vm")?;
+                self.hypervisor
+                    .resume_vm()
+                    .await
+                    .context("resume factory vm")
+            }
+            .await
+        } else {
+            self.hypervisor
+                .start_vm(VMM_START_TIMEOUT_SECS)
+                .await
+                .context("start vm")
+        };
         // A start that fails after spawning the VMM gets no exit watcher.
         // stop() then needs the identity to confirm the exit, or cleanup
         // never runs.
@@ -1647,8 +3707,9 @@ impl Sandbox for VirtSandbox {
             .await
             .context(format!("connect to address {:?}", address))?;
         let hypervisor_config = self.hypervisor.hypervisor_config().await;
-        Self::reseed_rng(self.agent.as_ref(), &hypervisor_config).await?;
-        Self::sync_time(self.agent.as_ref(), &hypervisor_config).await?;
+        let boot_from_template = self.is_factory_enabled();
+        Self::reseed_rng(self.agent.as_ref(), &hypervisor_config, boot_from_template).await?;
+        Self::sync_time(self.agent.as_ref(), boot_from_template).await?;
         self.set_agent_policy().await.context("set agent policy")?;
 
         self.resource_manager
@@ -1691,55 +3752,7 @@ impl Sandbox for VirtSandbox {
             .await
             .context("failed to store guest details")?;
 
-        let agent = self.agent.clone();
-        let sender = self.msg_sender.clone();
-        let cancel_token = self.cancel_token.clone();
-        let oom_notifier = self.oom_notifier.clone();
-
-        info!(sl!(), "oom watcher start");
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        // Sandbox or VM is shutting down, gracefully exit watcher
-                        info!(sl!(), "oom watcher cancelled, sandbox is stopping");
-                        break;
-                    }
-                    res = agent.get_oom_event(agent::Empty::new()) => {
-                        match res.context("get oom event") {
-                            Ok(resp) => {
-                                let cid = &resp.container_id;
-                                warn!(sl!(), "send oom event for container {}", &cid);
-                                // CRI-O reads a file rather than the event below.
-                                oom_notifier.notify(cid).await;
-                                let event = TaskOOM {
-                                    container_id: cid.to_string(),
-                                    ..Default::default()
-                                };
-                                let msg = Message::new(Action::Event(Arc::new(event)));
-                                let lock_sender = sender.lock().await;
-                                if let Err(err) = lock_sender.send(msg).await.context("send event") {
-                                    error!(
-                                        sl!(),
-                                        "failed to send oom event for {} error {:?}", cid, err
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                // Handle errors by type
-                                if is_normal_oom_shutdown_error(&err) {
-                                    info!(sl!(), "oom watcher exit on sandbox shutdown: {:?}", err);
-                                    break;
-                                } else {
-                                    warn!(sl!(), "failed to get oom event error {:?}", err);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        self.start_oom_watcher();
 
         let sandbox = self.clone();
         self.monitor
@@ -1757,6 +3770,38 @@ impl Sandbox for VirtSandbox {
         self.save().await.context("save state")?;
 
         Ok(())
+    }
+
+    async fn snapshot(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        destination: &Path,
+    ) -> Result<()> {
+        self.create_portable_snapshot(container_manager, destination)
+            .await
+    }
+
+    async fn activate_restore(
+        &self,
+        container_manager: Arc<dyn ContainerManager>,
+        target_id: &str,
+    ) -> Result<bool> {
+        self.activate_restore_transaction(container_manager, target_id)
+            .await
+    }
+
+    async fn persist_runtime_state(&self) -> Result<()> {
+        if self.inner.read().await.state == SandboxState::Stopped {
+            return Ok(());
+        }
+
+        // Keep cleanup from removing the persistence directory while saving,
+        // and skip saving once cleanup has finished.
+        let steps = self.cleanup_steps.lock().await;
+        if steps.hypervisor && steps.resources && steps.netns && steps.rootless_runtime_dir {
+            return Ok(());
+        }
+        self.save().await.map(drop)
     }
 
     /// Core function for starting a VM from a template
@@ -1807,7 +3852,7 @@ impl Sandbox for VirtSandbox {
         inner.vmm_start_attempted = true;
         let started = self
             .hypervisor
-            .start_vm(10_000)
+            .start_vm(VMM_START_TIMEOUT_SECS)
             .await
             .context("start template vm");
         self.remember_vmm_process().await;
@@ -2038,7 +4083,20 @@ impl Sandbox for VirtSandbox {
             }
         }
 
+        // The restore workspace lives on disk, recorded in the run directory
+        // that the hypervisor step removes. Remove it first, once the resources
+        // no longer use it, so a failed removal is retried from the record.
+        let mut workspace_removed = true;
         if steps.resources && !steps.hypervisor {
+            if let Err(e) =
+                cleanup_restore_workspace(&self.sid).context("remove private restore storage")
+            {
+                errors.push(e);
+                workspace_removed = false;
+            }
+        }
+
+        if steps.resources && workspace_removed && !steps.hypervisor {
             info!(sl!(), "delete hypervisor");
             // The initdata image was the VM's disk and goes with it: its
             // directory is named after the sandbox, apart from the VM's own.
@@ -2425,6 +4483,7 @@ impl Persist for VirtSandbox {
                     hypervisor_state.hypervisor_type
                 )),
             }?,
+            restore: Some(self.restore_context.persist_state().await),
         };
         persist::to_disk(&sandbox_state, &self.sid)?;
         Ok(sandbox_state)
@@ -2435,6 +4494,7 @@ impl Persist for VirtSandbox {
         sandbox_state: Self::State,
     ) -> Result<Self> {
         let config = sandbox_args.toml_config;
+        let restore_state = sandbox_state.restore;
         let r = sandbox_state.resource.unwrap_or_default();
         let mut h = sandbox_state.hypervisor.unwrap_or_default();
         h.id = restored_hypervisor_id(&sandbox_args.sid, &h.id)?;
@@ -2496,8 +4556,10 @@ impl Persist for VirtSandbox {
         if sandbox_state.vmm_exit_confirmed {
             vmm_exit_confirmed.cancel();
         }
+        let restore_context = Arc::new(RestoreContext::from_persist(&sid, restore_state)?);
         Ok(Self {
             sid: sid.to_string(),
+            package_version: sandbox_args.package_version,
             msg_sender: Arc::new(Mutex::new(sandbox_args.sender)),
             inner: Arc::new(RwLock::new(inner)),
             agent,
@@ -2525,6 +4587,7 @@ impl Persist for VirtSandbox {
             created_netns: sandbox_state.created_netns,
             saving_state: Arc::new(Mutex::new(())),
             restored_keep_abnormal: sandbox_state.keep_abnormal,
+            restore_context,
         })
     }
 }

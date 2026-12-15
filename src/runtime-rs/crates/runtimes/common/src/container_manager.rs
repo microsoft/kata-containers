@@ -5,9 +5,9 @@
 //
 
 use crate::types::{
-    ContainerConfig, ContainerID, ContainerProcess, ExecProcessRequest, KillRequest,
-    ProcessExitStatus, ProcessStateInfo, ResizePTYRequest, ShutdownRequest, StatsInfo,
-    UpdateRequest, PID,
+    ContainerConfig, ContainerID, ContainerProcess, ContainerSnapshotInventory, ExecProcessRequest,
+    GuestContainerId, HostContainerId, KillRequest, ProcessExitStatus, ProcessStateInfo,
+    ResizePTYRequest, ShutdownRequest, StatsInfo, UpdateRequest, PID,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -32,9 +32,17 @@ pub trait ContainerManager: Send + Sync {
     async fn start_process(&self, process_id: &ContainerProcess) -> Result<PID>;
     async fn state_process(&self, process_id: &ContainerProcess) -> Result<ProcessStateInfo>;
     async fn wait_process(&self, process_id: &ContainerProcess) -> Result<ProcessExitStatus>;
+    async fn prepare_restored_container(
+        &self,
+        host_id: &HostContainerId,
+        guest_id: &GuestContainerId,
+    ) -> Result<()>;
+    async fn mark_restored_container_running(&self, host_id: &HostContainerId) -> Result<PID>;
+    async fn complete_synthetic_init(&self, process_id: &ContainerProcess) -> Result<()>;
 
     // utility
     async fn pid(&self) -> Result<PID>;
     async fn need_shutdown_sandbox(&self, req: &ShutdownRequest) -> bool;
     async fn is_sandbox_container(&self, process_id: &ContainerProcess) -> bool;
+    async fn snapshot_inventory(&self) -> Result<ContainerSnapshotInventory>;
 }
