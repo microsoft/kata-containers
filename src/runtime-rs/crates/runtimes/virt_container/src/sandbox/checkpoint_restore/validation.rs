@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use crate::sandbox::StartMode;
 
-use super::artifacts::{rootfs, vm};
+use super::artifacts::{rootfs, vm, vmdk};
 use super::identity::{uses_source_layout, RUNTIME_ASSET_IDENTITY_OPTION};
 use super::manifest::{
     CheckpointManifest, WORKLOAD_CHECKPOINT_MANIFEST, WORKLOAD_CHECKPOINT_STATE,
@@ -35,7 +35,10 @@ const IMMUTABLE_ROOTFS_RESOLUTION_OPTION: &str = "io.katacontainers.checkpoint.r
 #[serde(deny_unknown_fields)]
 struct ImmutableRootfsResolutionOption {
     checkpoint_key: String,
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    layers: Option<Vec<String>>,
 }
 
 pub(super) fn immutable_rootfs_resolutions(
@@ -53,14 +56,30 @@ pub(super) fn immutable_rootfs_resolutions(
         })?;
     let mut result = HashMap::with_capacity(entries.len());
     for entry in entries {
-        if entry.checkpoint_key.is_empty()
-            || entry.path.is_empty()
-            || result
-                .insert(
-                    entry.checkpoint_key,
-                    rootfs::ImmutableRootfsResolution::new(entry.path),
+        let resolution = match (entry.path, entry.layers) {
+            (Some(path), None) if !path.is_empty() => rootfs::ImmutableRootfsResolution::new(path),
+            (None, Some(layers)) if !layers.is_empty() => {
+                let mut unique = HashSet::new();
+                if layers
+                    .iter()
+                    .any(|path| !Path::new(path).is_absolute() || !unique.insert(path))
+                {
+                    return Err(CommonError::InvalidSandboxOperation(
+                        "VMDK layer resolution paths must be absolute and distinct".into(),
+                    )
+                    .into());
+                }
+                rootfs::ImmutableRootfsResolution::Layers(layers)
+            }
+            _ => {
+                return Err(CommonError::InvalidSandboxOperation(
+                    "immutable rootfs resolution requires either path or layers".into(),
                 )
-                .is_some()
+                .into())
+            }
+        };
+        if entry.checkpoint_key.is_empty()
+            || result.insert(entry.checkpoint_key, resolution).is_some()
         {
             return Err(CommonError::InvalidSandboxOperation(
                 "invalid or duplicate immutable rootfs resolution".to_string(),
@@ -361,6 +380,16 @@ impl RestoreManifestValidation<'_> {
 impl<'a> RestoreManifestValidation<'a> {
     pub(super) async fn validate(&self) -> Result<vm::ValidatedVmArtifacts<'a>> {
         let manifest = self.manifest;
+        if manifest.rootfs.iter().any(|rootfs| {
+            rootfs.immutable_lower.as_ref().is_some_and(|lower| {
+                matches!(
+                    lower.source,
+                    super::manifest::ImmutableRootfsSource::Vmdk { .. }
+                )
+            })
+        }) {
+            vmdk::validate_backend(&manifest.hypervisor)?;
+        }
         validate_task_count(manifest.tasks.len())?;
         validate_network_count(manifest.network_macs.len())?;
 
@@ -470,12 +499,13 @@ impl RestoreBindingValidation<'_> {
         let source_rootfs = manifest
             .rootfs
             .iter()
-            .map(|rootfs| (rootfs.checkpoint_key.as_str(), rootfs))
+            .enumerate()
+            .map(|(position, rootfs)| (rootfs.checkpoint_key.as_str(), (position, rootfs)))
             .collect::<HashMap<_, _>>();
 
         if source_rootfs.len() != manifest.rootfs.len()
             || source_rootfs.len() != source_tasks.len()
-            || source_rootfs.values().any(|rootfs| {
+            || source_rootfs.values().any(|(_, rootfs)| {
                 rootfs.device_id.is_empty()
                     || rootfs
                         .immutable_lower
@@ -513,14 +543,15 @@ impl RestoreBindingValidation<'_> {
                     ))
                 })?;
 
-            let rootfs = source_rootfs
-                .get(task.checkpoint_key.as_str())
-                .ok_or_else(|| {
-                    CommonError::InvalidSandboxOperation(format!(
-                        "restore task key {} has no rootfs",
-                        task.checkpoint_key
-                    ))
-                })?;
+            let (position, rootfs) =
+                source_rootfs
+                    .get(task.checkpoint_key.as_str())
+                    .ok_or_else(|| {
+                        CommonError::InvalidSandboxOperation(format!(
+                            "restore task key {} has no rootfs",
+                            task.checkpoint_key
+                        ))
+                    })?;
 
             if task.task_id.is_empty() || !new_ids.insert(task.task_id.as_str()) {
                 return Err(CommonError::InvalidSandboxOperation(format!(
@@ -547,6 +578,19 @@ impl RestoreBindingValidation<'_> {
                 checkpoint_key: task.checkpoint_key.clone(),
                 task_id: task.task_id.clone(),
                 rootfs_device_ids,
+                rootfs_helper_paths: rootfs
+                    .immutable_lower
+                    .as_ref()
+                    .and_then(|lower| {
+                        if let super::manifest::ImmutableRootfsSource::Vmdk { layout } =
+                            &lower.source
+                        {
+                            Some(layout.helper_paths(&self.pending.artifact_dir, *position))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default(),
             });
         }
 
@@ -584,6 +628,16 @@ async fn validate_checkpoint_device_inventory(
     hypervisor_name: &str,
     initrd: &str,
 ) -> Result<()> {
+    for device in devices {
+        if let DeviceType::BlockModern(block) = device {
+            if matches!(
+                block.lock().await.config.source,
+                hypervisor::BlockSourceFormat::Vmdk(_)
+            ) {
+                vmdk::validate_backend(hypervisor_name)?;
+            }
+        }
+    }
     // Preserve the existing QEMU device allowlist. Cloud Hypervisor and
     // Dragonball did not previously impose a VMM-side device allowlist.
     if hypervisor_name != hypervisor::HYPERVISOR_QEMU {
@@ -730,6 +784,62 @@ mod tests {
     }
 
     #[test]
+    fn vmdk_restore_resolution_accepts_only_an_ordered_path_inventory() {
+        let valid =
+            serde_json::json!([{"checkpoint_key":"counter","layers":["/cache/a","/cache/b"]}]);
+        let options =
+            HashMap::from([(IMMUTABLE_ROOTFS_RESOLUTION_OPTION.into(), valid.to_string())]);
+        let mut entries = immutable_rootfs_resolutions(&options).unwrap().unwrap();
+        assert!(matches!(entries.remove("counter"),
+            Some(rootfs::ImmutableRootfsResolution::Layers(paths)) if paths == ["/cache/a", "/cache/b"]));
+        for value in [
+            serde_json::json!([{"checkpoint_key":"counter","layers":[]}]),
+            serde_json::json!([{"checkpoint_key":"counter","path":"/cache/a","layers":["/cache/a"]}]),
+            serde_json::json!([{"checkpoint_key":"counter","layers":["relative"]}]),
+            serde_json::json!([{"checkpoint_key":"counter","layers":["/cache/a","/cache/a"]}]),
+            serde_json::json!([{"checkpoint_key":"counter","layers":["/cache/a"],"sha256":"obsolete"}]),
+            serde_json::json!([valid[0].clone(), valid[0].clone()]),
+        ] {
+            let options =
+                HashMap::from([(IMMUTABLE_ROOTFS_RESOLUTION_OPTION.into(), value.to_string())]);
+            assert!(immutable_rootfs_resolutions(&options).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn vmdk_checkpoint_remains_gated_before_backend_integration() {
+        let device = DeviceType::BlockModern(std::sync::Arc::new(tokio::sync::Mutex::new(
+            BlockDeviceModern {
+                device_id: "lower".into(),
+                config: hypervisor::BlockConfigModern {
+                    path_on_host: "/reserved/not-materialized.vmdk".into(),
+                    source: hypervisor::BlockSourceFormat::Vmdk(Default::default()),
+                    is_readonly: true,
+                    driver_option: KATA_BLK_DEV_TYPE.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )));
+        for backend in [
+            hypervisor::HYPERVISOR_QEMU,
+            hypervisor::HYPERVISOR_NAME_CH,
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        ] {
+            let error =
+                validate_checkpoint_device_inventory(std::slice::from_ref(&device), backend, "")
+                    .await
+                    .unwrap_err();
+            let expected = if backend == hypervisor::HYPERVISOR_QEMU {
+                "blocks VM migration"
+            } else {
+                "requires backend restore integration"
+            };
+            assert!(format!("{error:#}").contains(expected));
+        }
+    }
+
+    #[test]
     fn checkpoint_output_allows_unknown_entries_and_rejects_owned_names() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join(".nfs00000001"), b"containerd log").unwrap();
@@ -848,6 +958,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_binding_carries_only_generated_helper_ownership() {
+        use super::super::manifest::{CheckpointVmdk, ImmutableRootfsSource, VmdkBacking};
+        let (request, mut manifest) = restore_inventory();
+        manifest.rootfs[0].immutable_lower.as_mut().unwrap().source = ImmutableRootfsSource::Vmdk {
+            layout: CheckpointVmdk {
+                backings: vec![
+                    VmdkBacking::Helper {
+                        file: "storage/rootfs-0-lower-0.raw".into(),
+                        size: 512,
+                    },
+                    VmdkBacking::Bundled {
+                        file: "storage/rootfs-0-lower-1.raw".into(),
+                        size: 4096,
+                    },
+                ],
+                extents: Vec::new(),
+            },
+        };
+        let pending = pending_restore(&request, manifest);
+        let (_, tasks) = RestoreBindingValidation {
+            request: &request,
+            pending: &pending,
+        }
+        .validate()
+        .await
+        .unwrap();
+        assert!(tasks[0].rootfs_helper_paths.is_empty());
+        assert_eq!(
+            tasks[1].rootfs_helper_paths,
+            [std::path::PathBuf::from(
+                "/private-restore/rootfs-0-lower-0.raw"
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn restore_mapping_preserves_error_order() {
         for case in 0..16 {
             let (mut request, mut manifest) = restore_inventory();
@@ -960,6 +1106,7 @@ mod tests {
             checkpoint_path: request.checkpoint_path.clone(),
             options: request.options.clone(),
             manifest,
+            artifact_dir: "/private-restore".into(),
         }
     }
 

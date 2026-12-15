@@ -162,8 +162,8 @@ impl ContainerCheckpointRestore for VirtContainerManager {
                 ));
             }
 
-            task.rootfs_device_ids = container
-                .checkpoint_rootfs_ids()
+            (task.rootfs_device_ids, task.rootfs_helper_paths) = container
+                .checkpoint_rootfs()
                 .await
                 .context(format!("inspect checkpoint task {} rootfs", task.task_id))?;
         }
@@ -287,7 +287,10 @@ impl ContainerCheckpointRestore for VirtContainerManager {
 
             let restored_rootfs = self
                 .resource_manager
-                .adopt_restored_rootfs(&restored_task.rootfs_device_ids)
+                .adopt_restored_rootfs(
+                    &restored_task.rootfs_device_ids,
+                    &restored_task.rootfs_helper_paths,
+                )
                 .await
                 .context(format!("adopt restored rootfs for task {}", task.task_id))?;
 

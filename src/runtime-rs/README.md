@@ -89,6 +89,66 @@ Communication with guest OS agent via ttRPC. Supports `KataAgent` for full conta
 
 State serialization to disk for sandbox recovery after restart. Stores `state.json` under `/run/kata/<sandbox-id>/`.
 
+## Structured VMDK checkpoint artifacts
+
+The rootfs artifact layer can represent a read-only structured VMDK lower
+beside the existing raw writable upper. This is preparatory support only:
+VMDK checkpoint/restore remains rejected at the runtime boundary until a
+backend restore integration is supplied. In particular, QEMU's VMDK driver
+blocks the VM migration used for checkpoint capture. The CLH disk-ID mapping
+and descriptor creation are separate changes.
+
+The manifest stores ordered extents as backing indices, lengths, and offsets
+in 512-byte sectors. Backings are classified as externally referenced layers,
+bundled layers, or runtime-generated helper artifacts. The rootfs explicitly
+identifies generated GPT and padding files; filenames are not used to infer
+ownership. Original helper bytes are preserved instead of regenerating GPT
+metadata using new snapshot IDs.
+
+The existing `checkpoint_immutable_rootfs` setting applies to VMDK backings:
+
+| Mode | Layer contents | Generated GPT/padding |
+| --- | --- | --- |
+| `reference` | Resolved externally at restore | Bundled in the checkpoint |
+| `bundled` | Bundled in the checkpoint | Bundled in the checkpoint |
+
+Helpers and bundled layers are pinned before VM capture, using open file
+descriptors and file identity metadata. Their copies are published after VM
+recovery through the existing rootfs finalization stage. Publication refuses
+to replace existing artifacts and rejects files changed since preparation.
+Restore reconstructs the structured source in private restore storage; it
+does not materialize a descriptor or attach the disk itself.
+
+In reference mode, supply the existing restore-only RPC option
+`io.katacontainers.checkpoint.rootfs.immutable` with an ordered list of layer
+paths for each VMDK rootfs:
+
+```json
+[
+  {
+    "checkpoint_key": "counter",
+    "layers": ["/snapshotter/new-a/layer.erofs", "/snapshotter/new-b/layer.erofs"]
+  }
+]
+```
+
+Order follows the first occurrence of each distinct external backing file in
+the saved extent list, excluding helpers. Repeated extents using the same file
+need one path. These paths must exist before VM restore, match saved backing
+sizes, and remain retained by the caller for the VM's lifetime. They are not
+stored as source-path hints in the manifest. No content hash is acquired or
+compared by this change; verity identities and retention/discovery integration
+remain separate work.
+
+The raw-lower resolution form remains `{"checkpoint_key":"counter","path":"/cache/layer.erofs"}`.
+VMDK bundled mode needs no caller resolution and rejects a conflicting
+resolution inventory. Restore retains generated-helper ownership so another
+checkpoint can distinguish helpers from layer data. Shared reference files
+are not deleted by private restore cleanup.
+
+New checkpoints use manifest version 11. As with the upstream strict version
+policy, older checkpoints, including version 10, must be recreated.
+
 ## Build from Source and Install
 
 ### Prerequisites

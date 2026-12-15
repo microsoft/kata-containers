@@ -10,6 +10,7 @@ pub(super) mod rootfs;
 ))]
 pub(super) mod sparse_memory;
 pub(super) mod vm;
+pub(super) mod vmdk;
 mod worker;
 
 use std::{fs, os::unix::fs::MetadataExt, path::Path};

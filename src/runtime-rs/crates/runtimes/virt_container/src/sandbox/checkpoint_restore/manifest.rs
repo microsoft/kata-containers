@@ -17,7 +17,7 @@ use crate::sandbox::checkpoint_restore::artifacts::{publish_noreplace, remove_ow
 
 use super::checkpoint_files;
 
-pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 10;
+pub(super) const WORKLOAD_CHECKPOINT_FORMAT_VERSION: u32 = 11;
 pub(super) const WORKLOAD_CHECKPOINT_MANIFEST: &str = "manifest.json";
 pub(super) const WORKLOAD_CHECKPOINT_STATE: &str = "vm";
 pub(super) const WORKLOAD_CHECKPOINT_STORAGE: &str = "storage";
@@ -82,6 +82,33 @@ pub(super) enum ImmutableRootfsSource {
         format: String,
         size: u64,
     },
+    Vmdk {
+        layout: CheckpointVmdk,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointVmdk {
+    pub(super) backings: Vec<VmdkBacking>,
+    pub(super) extents: Vec<CheckpointVmdkExtent>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum VmdkBacking {
+    Reference { layer: usize, size: u64 },
+    Bundled { file: String, size: u64 },
+    Helper { file: String, size: u64 },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointVmdkExtent {
+    pub(super) backing: usize,
+    pub(super) sectors: u64,
+    /// Offset in 512-byte sectors within the backing file.
+    pub(super) file_offset: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -242,7 +269,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join(WORKLOAD_CHECKPOINT_STATE)).unwrap();
         let path = directory.path().join(WORKLOAD_CHECKPOINT_MANIFEST);
-        for version in [3, 4, 5, 6, 7, 8, 9] {
+        for version in [3, 4, 5, 6, 7, 8, 9, 10] {
             let mut manifest = serde_json::to_value(manifest(1, 128)).unwrap();
             manifest["format_version"] = version.into();
             if version == 4 {

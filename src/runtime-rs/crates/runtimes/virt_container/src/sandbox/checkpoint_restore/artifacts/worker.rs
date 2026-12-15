@@ -11,9 +11,12 @@ pub(in crate::sandbox::checkpoint_restore) const RESTORE_ARTIFACT_CONCURRENCY: u
 pub(in crate::sandbox::checkpoint_restore) static RESTORE_ARTIFACT_SEMAPHORE: Semaphore =
     Semaphore::const_new(RESTORE_ARTIFACT_CONCURRENCY);
 
-pub(in crate::sandbox::checkpoint_restore) async fn run_artifact_worker<F>(worker: F) -> Result<()>
+pub(in crate::sandbox::checkpoint_restore) async fn run_artifact_worker<F, T>(
+    worker: F,
+) -> Result<T>
 where
-    F: FnOnce() -> Result<()> + Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
 {
     let permit = RESTORE_ARTIFACT_SEMAPHORE
         .acquire()
