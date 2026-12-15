@@ -82,7 +82,7 @@ pub fn pod_checkpoint_profile_supported(runtime_options: Option<&[u8]>) -> bool 
 pub fn pod_checkpoint_config_supported(config: &TomlConfig) -> bool {
     if !matches!(
         config.runtime.hypervisor_name.as_str(),
-        "qemu" | "dragonball"
+        "qemu" | "clh" | "dragonball"
     ) {
         return false;
     }
@@ -203,6 +203,27 @@ mod tests {
         annotations::KATA_ANNO_CFG_HYPERVISOR_DEFAULT_MEMORY,
         config::{default, QemuConfig},
     };
+
+    #[rstest::rstest]
+    #[case::unspecified(None, true)]
+    #[case::none(Some("none"), true)]
+    #[case::virtio_fs(Some("virtio-fs"), false)]
+    #[case::virtio_9p(Some("virtio-9p"), false)]
+    fn clh_checkpoint_profile_requires_no_shared_fs(
+        #[case] shared_fs: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let mut config = TomlConfig::default();
+        config.runtime.hypervisor_name = "clh".to_string();
+        config
+            .hypervisor
+            .entry("clh".to_string())
+            .or_default()
+            .shared_fs
+            .shared_fs = shared_fs.map(str::to_string);
+
+        assert_eq!(pod_checkpoint_config_supported(&config), expected);
+    }
 
     #[test]
     fn config_path_matches_only_defaults() {
