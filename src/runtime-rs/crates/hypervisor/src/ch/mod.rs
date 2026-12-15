@@ -26,6 +26,7 @@ macro_rules! sl {
       };
   }
 
+mod disk_map;
 mod inner;
 mod inner_device;
 mod inner_hypervisor;

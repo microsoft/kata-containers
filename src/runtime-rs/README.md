@@ -95,8 +95,8 @@ The rootfs artifact layer can represent a read-only structured VMDK lower
 beside the existing raw writable upper. This is preparatory support only:
 VMDK checkpoint/restore remains rejected at the runtime boundary until a
 backend restore integration is supplied. In particular, QEMU's VMDK driver
-blocks the VM migration used for checkpoint capture. The CLH disk-ID mapping
-and descriptor creation are separate changes.
+blocks the VM migration used for checkpoint capture. Backend descriptor
+creation and VMDK admission are separate changes.
 
 The manifest stores ordered extents as backing indices, lengths, and offsets
 in 512-byte sectors. Backings are classified as externally referenced layers,
@@ -148,6 +148,15 @@ are not deleted by private restore cleanup.
 
 New checkpoints use manifest version 11. As with the upstream strict version
 policy, older checkpoints, including version 10, must be recreated.
+
+CLH workload checkpoints additionally record `vm/disk-map.json` (disk-map
+version 1), associating each Kata workload block-device ID with the native
+CLH disk ID in the snapshot configuration. The guest boot-image disk is
+excluded. Restore validates a one-to-one inventory and rewires disk paths by
+native ID, not list order or reusable Kata block indices. Other saved disk
+properties and source CPU/memory topology checks remain intact.
+Older CLH checkpoints without this artifact must be recreated; restore does
+not fall back to positional disk matching.
 
 ## Build from Source and Install
 

@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use super::inner::CloudHypervisorInner;
+use super::{disk_map::DiskMap, inner::CloudHypervisorInner};
 use crate::ch::utils::get_api_socket_path;
 use crate::ch::utils::get_vsock_path;
 use crate::kernel_param::KernelParams;
@@ -449,7 +449,6 @@ impl CloudHypervisorInner {
                 crate::DeviceType::BlockModern(block) => {
                     let block = block.lock().await;
                     blocks.push((
-                        block.config.index,
                         block.device_id.clone(),
                         PathBuf::from(&block.config.path_on_host),
                     ));
@@ -462,7 +461,6 @@ impl CloudHypervisorInner {
             }
         }
         networks.sort_by_key(|network| network.config.index);
-        blocks.sort_by_key(|(index, _, _)| *index);
 
         let snapshot_networks = config.net.as_deref_mut().unwrap_or_default();
         if snapshot_networks.len() != networks.len() || networks.len() != network_macs.len() {
@@ -484,34 +482,8 @@ impl CloudHypervisorInner {
         }
 
         let boot_image = Path::new(&self.config.boot_info.image);
-        let snapshot_disks = config.disks.as_deref_mut().unwrap_or_default();
-        let mut workload_disks = snapshot_disks
-            .iter_mut()
-            .filter(|disk| disk.path.as_deref() != Some(boot_image))
-            .collect::<Vec<_>>();
-        if workload_disks.len() != blocks.len() {
-            return Err(anyhow!(
-                "restored block inventory has {} devices, snapshot has {} workload disks",
-                blocks.len(),
-                workload_disks.len()
-            ));
-        }
-        let mut restored_ids = HashMap::with_capacity(blocks.len());
-        for (disk, (_, device_id, path)) in workload_disks.iter_mut().zip(blocks) {
-            let native_id = disk
-                .id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| anyhow!("restored block device {device_id} has no native id"))?;
-            if self.device_ids.contains_key(&device_id)
-                || restored_ids.insert(device_id.clone(), native_id).is_some()
-            {
-                return Err(anyhow!(
-                    "restored block device id is duplicated: {device_id}"
-                ));
-            }
-            disk.path = Some(path);
-        }
+        let restored_ids =
+            DiskMap::load(state_dir)?.rebind(&mut config, boot_image, &blocks, &self.device_ids)?;
 
         if let Some(vsock) = config.vsock.as_mut() {
             vsock.socket = PathBuf::from(get_vsock_path(&self.id)?);
@@ -966,6 +938,15 @@ impl CloudHypervisorInner {
             .context("Cloud Hypervisor snapshot did not produce config.json")?;
         fs::metadata(state_dir.join(CLH_TEMPLATE_STATE_FILE))
             .context("Cloud Hypervisor snapshot did not produce state.json")?;
+        let config: VmConfig =
+            serde_json::from_slice(&fs::read(state_dir.join(CLH_TEMPLATE_CONFIG_FILE))?)
+                .context("decode captured Cloud Hypervisor configuration")?;
+        DiskMap::capture(
+            &config,
+            Path::new(&self.config.boot_info.image),
+            &self.device_ids,
+        )?
+        .write(state_dir)?;
         Ok(topology)
     }
 
@@ -1443,6 +1424,14 @@ mod tests {
             .insert("existing-device".into(), "existing-native".into());
         push_restore_block(&mut ch, "runtime-disk", 0, &restored);
 
+        DiskMap::capture(
+            &config,
+            &boot,
+            &HashMap::from([("runtime-disk".into(), "native-disk".into())]),
+        )
+        .unwrap()
+        .write(state.path())
+        .unwrap();
         ch.prepare_restore_state(state.path(), &[], None)
             .await
             .unwrap();
@@ -1480,6 +1469,10 @@ mod tests {
         };
         fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
 
+        DiskMap::capture(&config, Path::new(""), &HashMap::new())
+            .unwrap()
+            .write(dir.path())
+            .unwrap();
         let mut ch = CloudHypervisorInner::default();
         ch.config.cpu_info.default_vcpus = 4.0;
         ch.config.cpu_info.default_maxvcpus = 8;
@@ -1541,6 +1534,18 @@ mod tests {
             push_restore_block(&mut ch, "runtime-0", 0, &state.path().join("new-0.img"));
             push_restore_block(&mut ch, "runtime-1", 1, &state.path().join("new-1.img"));
 
+            fs::write(
+                state.path().join(super::super::disk_map::DISK_MAP_FILE),
+                serde_json::to_vec(&serde_json::json!({
+                    "format_version": 1,
+                    "disks": [
+                        {"kata_device_id": "runtime-0", "clh_device_id": "native-0"},
+                        {"kata_device_id": "runtime-1", "clh_device_id": "native-1"}
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
             assert!(ch
                 .prepare_restore_state(state.path(), &[], None)
                 .await
@@ -1551,6 +1556,50 @@ mod tests {
             );
             assert_eq!(fs::read(config_path).unwrap(), original);
         }
+    }
+
+    #[actix_rt::test]
+    async fn restore_matches_native_ids_despite_reused_indices() {
+        let state = Builder::new()
+            .prefix("clh-reordered-restore")
+            .tempdir()
+            .unwrap();
+        let path = state.path().join(CLH_TEMPLATE_CONFIG_FILE);
+        let boot = state.path().join("boot.img");
+        let config = snapshot_config(
+            &boot,
+            ["b", "a"]
+                .iter()
+                .map(|id| ch_config::DiskConfig {
+                    id: Some(format!("native-{id}")),
+                    path: Some(state.path().join(format!("old-{id}.raw"))),
+                    readonly: *id == "b",
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let ids = HashMap::from([
+            ("kata-a".into(), "native-a".into()),
+            ("kata-b".into(), "native-b".into()),
+        ]);
+        DiskMap::capture(&config, &boot, &ids)
+            .unwrap()
+            .write(state.path())
+            .unwrap();
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.boot_info.image = boot.to_str().unwrap().into();
+        push_restore_block(&mut ch, "kata-a", 1, &state.path().join("new-a.raw"));
+        push_restore_block(&mut ch, "kata-b", 2, &state.path().join("new-b.raw"));
+        ch.prepare_restore_state(state.path(), &[], None)
+            .await
+            .unwrap();
+        let actual: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let mut expected = serde_json::to_value(config).unwrap();
+        expected["disks"][1]["path"] = serde_json::json!(state.path().join("new-b.raw"));
+        expected["disks"][2]["path"] = serde_json::json!(state.path().join("new-a.raw"));
+        assert_eq!(actual, expected);
+        assert_eq!(ch.device_ids, ids);
     }
 
     #[test]
