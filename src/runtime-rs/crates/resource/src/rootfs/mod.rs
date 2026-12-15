@@ -14,6 +14,7 @@ mod block_rootfs;
 mod erofs_rootfs;
 mod restore_blk_rootfs;
 pub mod virtual_volume;
+pub use erofs_rootfs::{erofs_lower_layout, ErofsLowerLayout};
 
 use hypervisor::{device::device_manager::DeviceManager, Hypervisor};
 use virtual_volume::{is_kata_virtual_volume, VirtualVolume};

@@ -981,8 +981,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reference_checkpoint_needs_no_inventory_and_accepts_owner_writable_lower() {
+    #[tokio::test]
+    async fn reference_lower_round_trips_from_typed_mounts() {
         let directory = tempfile::tempdir().unwrap();
         let checkpoint_root = directory.path().join("checkpoint");
         fs::create_dir(&checkpoint_root).unwrap();
@@ -1029,6 +1029,65 @@ mod tests {
             ImmutableRootfsSource::Reference { size } if *size == 21
         ));
         assert!(!checkpoint_root.join("storage/rootfs-lower.raw").exists());
+        let relocated = directory.path().join("relocated.erofs");
+        fs::rename(&lower, &relocated).unwrap();
+        let mut prepare = common::types::PrepareRestoreOptions {
+            checkpoint_path: checkpoint_root.to_str().unwrap().into(),
+            options: HashMap::new(),
+            operation_id: "restore-app".into(),
+            containers: vec![common::types::PrepareRestoreContainer {
+                name: "app".into(),
+                image_ref: "sha256:app".into(),
+                image_mounts: vec![kata_types::mount::Mount {
+                    source: relocated.to_str().unwrap().into(),
+                    fs_type: "erofs".into(),
+                    options: vec!["ro".into()],
+                    read_only: true,
+                    ..Default::default()
+                }],
+            }],
+        };
+        for case in ["matching", "size-mismatch", "missing"] {
+            let restore_dir = directory.path().join(case);
+            fs::create_dir(&restore_dir).unwrap();
+            if case == "size-mismatch" {
+                fs::write(&relocated, b"different length").unwrap();
+            } else if case == "missing" {
+                prepare.containers[0].image_mounts.clear();
+            }
+            let resolutions =
+                crate::sandbox::checkpoint_restore::validation::restore_rootfs_resolutions(
+                    &prepare, &artifacts,
+                )
+                .unwrap();
+            let result = RootfsRestore {
+                checkpoint_root: &checkpoint_root,
+                tasks: &[CheckpointTask {
+                    checkpoint_key: "app".into(),
+                    task_id: "new-app".into(),
+                }],
+                immutable_resolutions: resolutions,
+                rootfs: &artifacts,
+                restore_dir: &restore_dir,
+                sync_private_copy: true,
+            }
+            .restore()
+            .await;
+            if case == "matching" {
+                assert_eq!(
+                    result.unwrap()[1].config.path_on_host,
+                    relocated.to_str().unwrap()
+                );
+            } else {
+                let error = result.unwrap_err();
+                let expected = if case == "missing" {
+                    "missing immutable lower resolution"
+                } else {
+                    "does not match checkpoint"
+                };
+                assert!(format!("{error:#}").contains(expected));
+            }
+        }
     }
 
     #[tokio::test]

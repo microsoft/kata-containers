@@ -22,7 +22,7 @@ use super::{
     artifacts::{rootfs, RESTORE_ARTIFACT_CONCURRENCY, RESTORE_ARTIFACT_SEMAPHORE},
     manifest::CheckpointManifest,
     validation::{
-        immutable_rootfs_resolutions, RestoreBindingValidation, RestoreManifestValidation,
+        restore_rootfs_resolutions, RestoreBindingValidation, RestoreManifestValidation,
         RuntimeValidation,
     },
     PendingRestore,
@@ -286,7 +286,7 @@ impl VirtSandbox {
         }
         .validate()
         .await?;
-        let immutable_resolutions = immutable_rootfs_resolutions(&prepare.options)?;
+        let immutable_resolutions = restore_rootfs_resolutions(&prepare, &manifest.rootfs)?;
 
         let sandbox_config = self
             .sandbox_config

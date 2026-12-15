@@ -162,12 +162,19 @@ pub enum SandboxRequest {
     RestoreSandbox(Box<RestoreSandboxRequest>),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrepareRestoreContainer {
+    pub name: String,
+    pub image_ref: String,
+    pub image_mounts: Vec<Mount>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PrepareRestoreOptions {
     pub checkpoint_path: String,
     pub options: HashMap<String, String>,
     pub operation_id: String,
-    pub container_names: Vec<String>,
+    pub containers: Vec<PrepareRestoreContainer>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +233,7 @@ pub struct RestoreSandboxRequest {
     pub sandbox_config: SandboxConfig,
     pub checkpoint_path: String,
     pub options: HashMap<String, String>,
+    pub containers: Vec<PrepareRestoreContainer>,
     pub tasks: Vec<SandboxRestoreTask>,
     // Derived from the transport context. It is not a Sandbox API field.
     pub operation_timeout: Option<Duration>,

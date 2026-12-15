@@ -7,10 +7,10 @@
 use super::{
     CheckpointSandboxRequest, ContainerConfig, ContainerID, ContainerProcess,
     CreateSandboxRequest as InternalCreateSandboxRequest, ExecProcessRequest, KillRequest,
-    PrepareRestoreOptions, ResizePTYRequest, RestoreSandboxRequest, SandboxCheckpointTask,
-    SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest, SandboxRestoreTask,
-    SandboxStatusRequest, ShutdownRequest, StopSandboxRequest, TaskRequest, UpdateRequest,
-    DEFAULT_SHM_SIZE,
+    PrepareRestoreContainer, PrepareRestoreOptions, ResizePTYRequest, RestoreSandboxRequest,
+    SandboxCheckpointTask, SandboxConfig, SandboxID, SandboxNetworkEnv, SandboxRequest,
+    SandboxRestoreTask, SandboxStatusRequest, ShutdownRequest, StopSandboxRequest, TaskRequest,
+    UpdateRequest, DEFAULT_SHM_SIZE,
 };
 
 use kata_types::{annotations::cri_containerd, mount::Mount};
@@ -48,6 +48,20 @@ fn trans_from_shim_mount(from: &api::Mount) -> Mount {
         device_id: None,
         host_shared_fs_path: None,
         read_only,
+    }
+}
+
+impl From<sandbox_api::SandboxRestoreContainer> for PrepareRestoreContainer {
+    fn from(from: sandbox_api::SandboxRestoreContainer) -> Self {
+        Self {
+            name: from.name,
+            image_ref: from.image_ref,
+            image_mounts: from
+                .image_mounts
+                .iter()
+                .map(trans_from_shim_mount)
+                .collect(),
+        }
     }
 }
 
@@ -155,7 +169,7 @@ impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
                     checkpoint_path: prepare.checkpoint_path,
                     options: prepare.options,
                     operation_id: prepare.operation_id,
-                    container_names: prepare.containers.into_iter().map(|c| c.name).collect(),
+                    containers: prepare.containers.into_iter().map(Into::into).collect(),
                 });
 
         let sandbox_config = SandboxConfig {
@@ -335,6 +349,7 @@ impl TryFrom<sandbox_api::RestoreSandboxRequest> for SandboxRequest {
                 sandbox_config,
                 checkpoint_path: from.path,
                 options: from.annotations,
+                containers: prepare.containers.into_iter().map(Into::into).collect(),
                 tasks,
                 operation_timeout: None,
             },
@@ -823,6 +838,7 @@ mod tests {
                 options: vec![("runtime-asset-identity".into(), "asset-a".into())]
                     .into_iter()
                     .collect(),
+                containers: vec![restore_container_with_image_mounts()],
                 ..Default::default()
             });
 
@@ -837,6 +853,52 @@ mod tests {
             prepare.options.get("runtime-asset-identity"),
             Some(&"asset-a".to_string())
         );
+        assert_eq!(prepare.containers[0].name, "app");
+        assert_eq!(prepare.containers[0].image_ref, "sha256:image-a");
+        let mounts = &prepare.containers[0].image_mounts;
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].source, "/layers/app.erofs");
+        assert_eq!(mounts[0].destination, PathBuf::from("/lower"));
+        assert_eq!(mounts[0].fs_type, "erofs");
+        assert_eq!(
+            mounts[0].options,
+            [
+                "ro",
+                "loop",
+                "X-containerd.dmverity=/layers/app.erofs.dmverity"
+            ]
+        );
+        assert!(mounts[0].read_only);
+        assert_eq!(mounts[1].fs_type, "format/bind");
+        assert_eq!(mounts[1].options, ["bind", "ro"]);
+    }
+
+    fn restore_container_with_image_mounts() -> sandbox_api::SandboxRestoreContainer {
+        sandbox_api::SandboxRestoreContainer {
+            name: "app".into(),
+            image_ref: "sha256:image-a".into(),
+            image_mounts: vec![
+                api::Mount {
+                    source: "/layers/app.erofs".into(),
+                    target: "/lower".into(),
+                    type_: "erofs".into(),
+                    options: [
+                        "ro",
+                        "loop",
+                        "X-containerd.dmverity=/layers/app.erofs.dmverity",
+                    ]
+                    .map(str::to_string)
+                    .to_vec(),
+                    ..Default::default()
+                },
+                api::Mount {
+                    type_: "format/bind".into(),
+                    options: ["bind", "ro"].map(str::to_string).to_vec(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -846,6 +908,7 @@ mod tests {
         request.path = "/checkpoints/pod-a".into();
         let metadata = sandbox_api::SandboxPrepareRestoreOptions {
             operation_id: "restore-a".into(),
+            containers: vec![restore_container_with_image_mounts()],
             ..Default::default()
         };
         request.extensions.insert(
@@ -864,5 +927,14 @@ mod tests {
         assert_eq!(request.sandbox_config.sandbox_id, "sandbox-id");
         assert_eq!(request.operation_id, "restore-a");
         assert_eq!(request.checkpoint_path, "/checkpoints/pod-a");
+        assert_eq!(request.containers[0].name, "app");
+        assert_eq!(request.containers[0].image_ref, "sha256:image-a");
+        assert_eq!(request.containers[0].image_mounts.len(), 2);
+        assert_eq!(
+            request.containers[0].image_mounts[0].source,
+            "/layers/app.erofs"
+        );
+        assert!(request.containers[0].image_mounts[0].read_only);
+        assert_eq!(request.containers[0].image_mounts[1].fs_type, "format/bind");
     }
 }

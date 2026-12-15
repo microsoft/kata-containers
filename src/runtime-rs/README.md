@@ -121,9 +121,25 @@ after validating its native disk association and saved read-only flat-VMDK
 settings. It preserves the saved native disk IDs, queue settings, other disk
 properties, and source CPU/memory topology checks.
 
-In reference mode, supply the existing restore-only RPC option
-`io.katacontainers.checkpoint.rootfs.immutable` with an ordered list of layer
-paths for each VMDK rootfs:
+In reference mode, containerd supplies each container's read-only image mounts
+in the typed `CreateSandbox.prepare_restore` metadata before VM startup.
+Containerd unpacks the image in the handler's snapshotter when necessary and
+retains a read-only View under the sandbox lease. Runtime-rs carries the image
+reference and mounts through restore preparation, resolves Raw or VMDK
+backings, and checks that the later restore request matches the preparation.
+Bundled and blockfile rootfs artifacts ignore these image mounts.
+
+The resolver shares EROFS layout selection and backing order with container
+creation. It ignores non-EROFS wrapper mounts, skips empty VMDK backing files,
+and preserves the first occurrence of each distinct backing path. It rejects
+incompatible Raw, GPT/VMDK, or fsmerge/VMDK layouts. GPT lowers with additional
+`device=` backings are rejected rather than silently dropping those devices.
+Restore reuses saved extents and GPT/padding bytes; resolving the new image
+mounts does not regenerate GPT metadata.
+
+Callers that do not supply typed image mounts can still use the restore-only
+RPC option `io.katacontainers.checkpoint.rootfs.immutable`, with an ordered
+list of layer paths for each VMDK rootfs:
 
 ```json
 [
@@ -139,8 +155,10 @@ the saved extent list, excluding helpers. Repeated extents using the same file
 need one path. These paths must exist before VM restore, match saved backing
 sizes, and remain retained by the caller for the VM's lifetime. They are not
 stored as source-path hints in the manifest. No content hash is acquired or
-compared by this change; verity identities and retention/discovery integration
-remain separate work.
+compared by this change; verity identities remain separate work. Supplying
+both typed image mounts and an explicit resolution for the same referenced
+lower is rejected as a conflict; invalid typed mounts never fall back to the
+explicit option.
 
 The raw-lower resolution form remains `{"checkpoint_key":"counter","path":"/cache/layer.erofs"}`.
 VMDK bundled mode needs no caller resolution and rejects a conflicting

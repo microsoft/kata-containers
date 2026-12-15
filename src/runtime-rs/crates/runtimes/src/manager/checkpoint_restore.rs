@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use common::{
     error::Error as CommonError,
-    types::{CheckpointSandboxRequest, RestoreSandboxRequest, SandboxResponse},
+    types::{
+        CheckpointSandboxRequest, PrepareRestoreContainer, RestoreSandboxRequest, SandboxResponse,
+    },
     CheckpointRestoreRuntime,
 };
 use tokio::sync::{RwLock, RwLockWriteGuard};
@@ -36,6 +38,24 @@ pub(super) async fn acquire_operation_guard(
     Ok((guard, remaining))
 }
 
+fn restore_containers_match(
+    prepared: &[PrepareRestoreContainer],
+    requested: &[PrepareRestoreContainer],
+) -> bool {
+    if requested.is_empty()
+        && prepared
+            .iter()
+            .all(|container| container.image_mounts.is_empty())
+    {
+        return true;
+    }
+    let mut prepared: Vec<_> = prepared.iter().collect();
+    let mut requested: Vec<_> = requested.iter().collect();
+    prepared.sort_by(|a, b| a.name.cmp(&b.name));
+    requested.sort_by(|a, b| a.name.cmp(&b.name));
+    prepared == requested
+}
+
 impl RuntimeHandlerManager {
     pub(super) async fn handle_restore_sandbox(
         &self,
@@ -55,7 +75,11 @@ impl RuntimeHandlerManager {
                 "restore requires CreateSandbox prepare_restore".to_string(),
             )
         })?;
-        let mut expected_names = prepare.container_names.clone();
+        let mut expected_names: Vec<_> = prepare
+            .containers
+            .iter()
+            .map(|container| container.name.clone())
+            .collect();
         let mut actual_names: Vec<_> = req
             .tasks
             .iter()
@@ -66,6 +90,7 @@ impl RuntimeHandlerManager {
         if req.operation_id != prepare.operation_id
             || req.checkpoint_path != prepare.checkpoint_path
             || expected_names != actual_names
+            || !restore_containers_match(&prepare.containers, &req.containers)
         {
             return Err(CommonError::InvalidSandboxOperation(
                 "restore request does not match prepared sandbox".to_string(),
@@ -273,14 +298,52 @@ mod tests {
     use common::{
         error::Error as CommonError,
         types::{
-            CheckpointSandboxRequest, PrepareRestoreOptions, RestoreSandboxInfo,
-            RestoreSandboxRequest, RestoredSandboxTask, SandboxCheckpointTask, SandboxRestoreTask,
+            CheckpointSandboxRequest, PrepareRestoreContainer, PrepareRestoreOptions,
+            RestoreSandboxInfo, RestoreSandboxRequest, RestoredSandboxTask, SandboxCheckpointTask,
+            SandboxRestoreTask,
         },
         CheckpointRestoreRuntime, ContainerCheckpointRestore, SandboxCheckpointRestore,
     };
     use tokio::sync::RwLock;
 
-    use super::{acquire_operation_guard, run_checkpoint_transaction};
+    use super::{acquire_operation_guard, restore_containers_match, run_checkpoint_transaction};
+
+    #[test]
+    fn restore_image_mounts_match_prepared_metadata_by_container_name() {
+        let app = PrepareRestoreContainer {
+            name: "app".into(),
+            image_ref: "sha256:app".into(),
+            image_mounts: ["/layers/top", "/layers/base"]
+                .map(|path| kata_types::mount::Mount {
+                    source: path.into(),
+                    fs_type: "erofs".into(),
+                    options: vec!["ro".into()],
+                    read_only: true,
+                    ..Default::default()
+                })
+                .to_vec(),
+        };
+        let mut sidecar = app.clone();
+        sidecar.name = "sidecar".into();
+        let prepared = vec![app.clone(), sidecar.clone()];
+        assert!(restore_containers_match(&prepared, &[sidecar, app.clone()]));
+        assert!(!restore_containers_match(&prepared, &[]));
+        let mut changed = prepared.clone();
+        changed[0].image_mounts.reverse();
+        assert!(!restore_containers_match(&prepared, &changed));
+        changed = prepared.clone();
+        changed[0].image_ref = "sha256:other".into();
+        assert!(!restore_containers_match(&prepared, &changed));
+        changed = prepared.clone();
+        changed[0].image_mounts[0].source = "/layers/other".into();
+        assert!(!restore_containers_match(&prepared, &changed));
+
+        let legacy = PrepareRestoreContainer {
+            image_mounts: Vec::new(),
+            ..app
+        };
+        assert!(restore_containers_match(&[legacy], &[]));
+    }
 
     struct TestCheckpointSandbox {
         calls: Arc<Mutex<Vec<&'static str>>>,

@@ -295,11 +295,12 @@ impl CheckpointVmdk {
 #[cfg(test)]
 mod tests {
     use super::super::super::manifest::{CheckpointRootfs, CheckpointTask, ImmutableRootfsSource};
-    use super::super::rootfs::{ImmutableRootfsResolution, RootfsCheckpoint, RootfsRestore};
+    use super::super::rootfs::{RootfsCheckpoint, RootfsRestore};
     use super::*;
-    use common::types::SandboxCheckpointTask;
+    use common::types::{PrepareRestoreContainer, PrepareRestoreOptions, SandboxCheckpointTask};
     use hypervisor::{BlockConfigModern, BlockDeviceModern, BlockSourceFormat};
     use kata_types::gpt_disk::{generate_gpt_metadata, ErofsLayer};
+    use kata_types::mount::Mount;
     use std::{convert::TryFrom, fs};
 
     fn fixture(root: &Path) -> (VmdkConfig, Vec<PathBuf>, Vec<String>) {
@@ -423,14 +424,30 @@ mod tests {
                         fs::remove_file(helper).unwrap();
                     }
                 }
-                let resolutions = if mode == CheckpointImmutableRootfsMode::Reference {
-                    Some(HashMap::from([(
-                        "counter".into(),
-                        ImmutableRootfsResolution::Layers(layers.clone()),
-                    )]))
-                } else {
-                    None
+                let prepare = PrepareRestoreOptions {
+                    checkpoint_path: checkpoint.to_str().unwrap().into(),
+                    options: HashMap::new(),
+                    operation_id: format!("restore-{generation}"),
+                    containers: vec![PrepareRestoreContainer {
+                        name: "counter".into(),
+                        image_ref: "sha256:counter".into(),
+                        image_mounts: layers
+                            .iter()
+                            .map(|path| Mount {
+                                source: path.clone(),
+                                fs_type: "erofs".into(),
+                                options: vec!["ro".into(), "loop".into()],
+                                read_only: true,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }],
                 };
+                let resolutions =
+                    crate::sandbox::checkpoint_restore::validation::restore_rootfs_resolutions(
+                        &prepare, &artifacts,
+                    )
+                    .unwrap();
                 blocks = RootfsRestore {
                     checkpoint_root: &checkpoint,
                     tasks: &[CheckpointTask {

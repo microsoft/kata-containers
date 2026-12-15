@@ -1196,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "containerd-shim-protos"
 version = "0.12.0"
-source = "git+https://github.com/Apokleos/rust-extensions.git?rev=ac953066d3100512e434d0541049cbc46319c236#ac953066d3100512e434d0541049cbc46319c236"
+source = "git+https://github.com/Camelron/rust-extensions.git?rev=a2e06f5ee1a6f3c4adb5ee567b2f1c7cd0f71814#a2e06f5ee1a6f3c4adb5ee567b2f1c7cd0f71814"
 dependencies = [
  "async-trait",
  "protobuf",

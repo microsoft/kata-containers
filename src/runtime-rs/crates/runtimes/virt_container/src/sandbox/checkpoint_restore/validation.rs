@@ -9,7 +9,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use common::error::Error as CommonError;
-use common::types::{CheckpointSandboxRequest, RestoreSandboxRequest, RestoredSandboxTask};
+use common::types::{
+    CheckpointSandboxRequest, PrepareRestoreOptions, RestoreSandboxRequest, RestoredSandboxTask,
+};
 use hypervisor::device::DeviceType;
 use hypervisor::{
     self, BlockDeviceModern, VmResourceTopology, KATA_BLK_DEV_TYPE, VIRTIO_BLOCK_MMIO,
@@ -24,8 +26,8 @@ use crate::sandbox::StartMode;
 use super::artifacts::{rootfs, vm, vmdk};
 use super::identity::{uses_source_layout, RUNTIME_ASSET_IDENTITY_OPTION};
 use super::manifest::{
-    CheckpointManifest, WORKLOAD_CHECKPOINT_MANIFEST, WORKLOAD_CHECKPOINT_STATE,
-    WORKLOAD_CHECKPOINT_STORAGE,
+    CheckpointManifest, CheckpointRootfs, ImmutableRootfsSource, VmdkBacking,
+    WORKLOAD_CHECKPOINT_MANIFEST, WORKLOAD_CHECKPOINT_STATE, WORKLOAD_CHECKPOINT_STORAGE,
 };
 use super::PendingRestore;
 
@@ -89,6 +91,109 @@ pub(super) fn immutable_rootfs_resolutions(
     }
 
     Ok(Some(result))
+}
+
+pub(super) fn restore_rootfs_resolutions(
+    prepare: &PrepareRestoreOptions,
+    rootfs: &[CheckpointRootfs],
+) -> Result<Option<HashMap<String, rootfs::ImmutableRootfsResolution>>> {
+    let mut resolutions = immutable_rootfs_resolutions(&prepare.options)?;
+    let mut containers = HashMap::new();
+    for container in &prepare.containers {
+        if container.name.is_empty()
+            || containers
+                .insert(container.name.as_str(), container)
+                .is_some()
+        {
+            return Err(CommonError::InvalidSandboxOperation(
+                "restore preparation has invalid or duplicate container names".into(),
+            )
+            .into());
+        }
+    }
+
+    for artifact in rootfs {
+        let Some(lower) = artifact.immutable_lower.as_ref() else {
+            continue;
+        };
+        let referenced = match &lower.source {
+            ImmutableRootfsSource::Reference { .. } => true,
+            ImmutableRootfsSource::Vmdk { layout } => layout
+                .backings
+                .iter()
+                .any(|backing| matches!(backing, VmdkBacking::Reference { .. })),
+            ImmutableRootfsSource::Bundled { .. } => false,
+        };
+        if !referenced {
+            continue;
+        }
+        let Some(container) = containers.get(artifact.checkpoint_key.as_str()) else {
+            continue;
+        };
+        if container.image_mounts.is_empty() {
+            continue;
+        }
+        if resolutions
+            .as_ref()
+            .is_some_and(|entries| entries.contains_key(&artifact.checkpoint_key))
+        {
+            return Err(CommonError::InvalidSandboxOperation(format!(
+                "conflicting immutable lower resolution for container {}",
+                container.name
+            ))
+            .into());
+        }
+
+        let resolution =
+            image_mount_resolution(&lower.source, &container.image_mounts).map_err(|error| {
+                CommonError::InvalidSandboxOperation(format!(
+                    "resolve immutable lower for container {}: {error:#}",
+                    container.name
+                ))
+            })?;
+        resolutions
+            .get_or_insert_with(HashMap::new)
+            .insert(artifact.checkpoint_key.clone(), resolution);
+    }
+    Ok(resolutions)
+}
+
+fn image_mount_resolution(
+    source: &ImmutableRootfsSource,
+    mounts: &[kata_types::mount::Mount],
+) -> Result<rootfs::ImmutableRootfsResolution> {
+    use resource::rootfs::{erofs_lower_layout, ErofsLowerLayout};
+
+    let layout = erofs_lower_layout(mounts)?.context("image mounts have no EROFS block lower")?;
+    let compatible = match (source, &layout) {
+        (ImmutableRootfsSource::Reference { .. }, ErofsLowerLayout::Raw(_)) => true,
+        (
+            ImmutableRootfsSource::Vmdk { layout: saved },
+            ErofsLowerLayout::Vmdk(_) | ErofsLowerLayout::GptVmdk(_),
+        ) => {
+            let gpt = saved
+                .backings
+                .iter()
+                .any(|backing| matches!(backing, VmdkBacking::Helper { .. }));
+            gpt == matches!(layout, ErofsLowerLayout::GptVmdk(_))
+        }
+        _ => false,
+    };
+    if !compatible {
+        return Err(anyhow::anyhow!(
+            "image mount lower layout does not match checkpoint"
+        ));
+    }
+    let mut paths = layout.backing_paths()?;
+    if paths.iter().any(|path| !Path::new(path).is_absolute()) {
+        return Err(anyhow::anyhow!("image backing paths must be absolute"));
+    }
+    let mut unique = HashSet::new();
+    paths.retain(|path| unique.insert(path.clone()));
+    Ok(match layout {
+        ErofsLowerLayout::Raw(path) => rootfs::ImmutableRootfsResolution::new(path),
+        _ => rootfs::ImmutableRootfsResolution::Layers(paths),
+    })
 }
 
 /// Check runtime configuration before checkpoint or restore work begins.
@@ -709,6 +814,178 @@ fn checkpoint_option_supported(key: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn restore_preparation() -> PrepareRestoreOptions {
+        PrepareRestoreOptions {
+            checkpoint_path: "/checkpoints/pod".into(),
+            options: HashMap::new(),
+            operation_id: "restore-pod".into(),
+            containers: vec![
+                common::types::PrepareRestoreContainer {
+                    name: "a".into(),
+                    image_ref: "sha256:a".into(),
+                    image_mounts: vec![kata_types::mount::Mount {
+                        source: "/new/a.erofs".into(),
+                        fs_type: "erofs".into(),
+                        options: vec!["ro".into()],
+                        read_only: true,
+                        ..Default::default()
+                    }],
+                },
+                common::types::PrepareRestoreContainer {
+                    name: "b".into(),
+                    image_ref: "sha256:b".into(),
+                    image_mounts: vec![kata_types::mount::Mount {
+                        fs_type: "overlay".into(),
+                        ..Default::default()
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn typed_mounts_resolve_reference_lowers_and_reject_option_conflicts() {
+        let (_, manifest) = restore_inventory();
+        let mut prepare = restore_preparation();
+        let mut entries = restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            entries.remove("a"),
+            Some(rootfs::ImmutableRootfsResolution::Raw(path)) if path == "/new/a.erofs"
+        ));
+
+        prepare.options.insert(
+            IMMUTABLE_ROOTFS_RESOLUTION_OPTION.into(),
+            r#"[{"checkpoint_key":"a","path":"/legacy/a.erofs"}]"#.into(),
+        );
+        assert!(restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+            .err()
+            .expect("typed and explicit resolutions must conflict")
+            .to_string()
+            .contains("conflicting immutable lower resolution for container a"));
+        prepare.containers[0].image_mounts.clear();
+        let mut entries = restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            entries.remove("a"),
+            Some(rootfs::ImmutableRootfsResolution::Raw(path)) if path == "/legacy/a.erofs"
+        ));
+        prepare.options.clear();
+        assert!(restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+            .unwrap()
+            .is_none());
+        prepare.containers.push(prepare.containers[0].clone());
+        assert!(restore_rootfs_resolutions(&prepare, &manifest.rootfs).is_err());
+    }
+
+    #[test]
+    fn typed_mounts_ignore_bundled_and_blockfile_lowers() {
+        let (_, mut manifest) = restore_inventory();
+        manifest.rootfs[0].immutable_lower.as_mut().unwrap().source =
+            ImmutableRootfsSource::Bundled {
+                file: "storage/lower.raw".into(),
+                format: "raw".into(),
+                size: 4096,
+            };
+        let mut prepare = restore_preparation();
+        prepare.containers[0].image_mounts[0].fs_type = "unsupported".into();
+        assert!(restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn typed_mounts_reject_incompatible_layouts_and_relative_paths() {
+        let (_, manifest) = restore_inventory();
+        let mut prepare = restore_preparation();
+        let raw = prepare.containers[0].image_mounts[0].clone();
+        for image_mounts in [
+            vec![kata_types::mount::Mount {
+                fs_type: "overlay".into(),
+                ..raw.clone()
+            }],
+            vec![raw.clone(), raw.clone()],
+            vec![kata_types::mount::Mount {
+                source: "relative.erofs".into(),
+                ..raw.clone()
+            }],
+            vec![kata_types::mount::Mount {
+                options: vec!["ro".into(), "device=/new/data".into()],
+                ..raw.clone()
+            }],
+            vec![kata_types::mount::Mount {
+                options: vec!["ro".into(), "X-containerd.dmverity=/new/a.dmverity".into()],
+                ..raw
+            }],
+        ] {
+            prepare.containers[0].image_mounts = image_mounts;
+            let error = restore_rootfs_resolutions(&prepare, &manifest.rootfs)
+                .err()
+                .expect("incompatible image mounts must be rejected");
+            assert!(error
+                .to_string()
+                .contains("resolve immutable lower for container a"));
+        }
+    }
+
+    #[test]
+    fn fsmerge_mounts_resolve_distinct_backings_and_reject_gpt() {
+        let directory = tempfile::tempdir().unwrap();
+        let fsmeta = directory.path().join("fsmeta");
+        let data = directory.path().join("data");
+        let empty = directory.path().join("empty");
+        fs::write(&fsmeta, [1; 4096]).unwrap();
+        fs::write(&data, [2; 8192]).unwrap();
+        fs::write(&empty, []).unwrap();
+        let saved = super::super::manifest::CheckpointVmdk {
+            backings: vec![
+                VmdkBacking::Reference {
+                    layer: 0,
+                    size: 4096,
+                },
+                VmdkBacking::Reference {
+                    layer: 1,
+                    size: 8192,
+                },
+            ],
+            extents: [0, 1, 0]
+                .map(|backing| super::super::manifest::CheckpointVmdkExtent {
+                    backing,
+                    sectors: if backing == 0 { 8 } else { 16 },
+                    file_offset: 0,
+                })
+                .to_vec(),
+        };
+        let source = ImmutableRootfsSource::Vmdk { layout: saved };
+        let mount = kata_types::mount::Mount {
+            source: fsmeta.to_str().unwrap().into(),
+            fs_type: "erofs".into(),
+            options: vec![
+                "ro".into(),
+                format!("device={}", empty.display()),
+                format!("device={}", data.display()),
+                format!("device={}", fsmeta.display()),
+            ],
+            read_only: true,
+            ..Default::default()
+        };
+        let rootfs::ImmutableRootfsResolution::Layers(paths) =
+            image_mount_resolution(&source, &[mount]).unwrap()
+        else {
+            panic!("expected VMDK backing paths");
+        };
+        assert_eq!(paths, [fsmeta.to_str().unwrap(), data.to_str().unwrap()]);
+        let gpt = [fsmeta, data].map(|path| kata_types::mount::Mount {
+            source: path.to_str().unwrap().into(),
+            fs_type: "erofs".into(),
+            ..Default::default()
+        });
+        assert!(image_mount_resolution(&source, &gpt).is_err());
+    }
+
     #[test]
     fn manifest_rejects_zero_vm_resource_topology() {
         for (vm_vcpus, vm_memory_mb) in [(0, 128), (1, 0)] {
@@ -921,6 +1198,7 @@ mod tests {
             },
             checkpoint_path: "/unused-inventory-test".into(),
             options: HashMap::new(),
+            containers: Vec::new(),
             tasks: ["b", "a"]
                 .iter()
                 .map(|&key| common::types::SandboxRestoreTask {

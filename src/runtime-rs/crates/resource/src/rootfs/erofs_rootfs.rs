@@ -63,6 +63,91 @@ const X_CONTAINERD_MKDIR_PATH: &str = "X-containerd.mkdir.path=";
 /// Template for mkdir option passed to guest agent (X-kata.mkdir.path)
 const X_KATA_MKDIR_PATH: &str = "X-kata.mkdir.path=";
 
+/// Ordered image backings, without generating GPT metadata or attaching devices.
+#[derive(Debug)]
+pub enum ErofsLowerLayout {
+    Raw(String),
+    Vmdk(Vec<String>),
+    GptVmdk(Vec<String>),
+}
+
+impl ErofsLowerLayout {
+    fn paths(&self) -> &[String] {
+        match self {
+            Self::Raw(path) => std::slice::from_ref(path),
+            Self::Vmdk(paths) | Self::GptVmdk(paths) => paths,
+        }
+    }
+
+    pub fn backing_paths(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Raw(path) => Ok(vec![path.clone()]),
+            _ => nonempty_erofs_paths(self.paths()),
+        }
+    }
+}
+
+pub fn erofs_lower_layout(mounts: &[Mount]) -> Result<Option<ErofsLowerLayout>> {
+    let erofs: Vec<_> = mounts
+        .iter()
+        .filter(|mount| mount.fs_type.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE))
+        .collect();
+    let Some(first) = erofs.first() else {
+        return Ok(None);
+    };
+    let gpt = erofs.len() > 1
+        || erofs.iter().any(|mount| {
+            mount
+                .options
+                .iter()
+                .any(|option| option.starts_with("X-containerd.dmverity"))
+        });
+    if gpt {
+        if erofs.iter().any(|mount| {
+            mount
+                .options
+                .iter()
+                .any(|option| option.starts_with("device="))
+        }) {
+            return Err(anyhow!(
+                "GPT EROFS lowers do not support additional device= backings"
+            ));
+        }
+        return Ok(Some(ErofsLowerLayout::GptVmdk(
+            erofs.iter().map(|mount| mount.source.clone()).collect(),
+        )));
+    }
+    let mut paths = vec![first.source.clone()];
+    paths.extend(
+        first
+            .options
+            .iter()
+            .filter_map(|option| option.strip_prefix("device=").map(str::to_string)),
+    );
+    if paths.len() == 1 {
+        Ok(Some(ErofsLowerLayout::Raw(first.source.clone())))
+    } else {
+        Ok(Some(ErofsLowerLayout::Vmdk(paths)))
+    }
+}
+
+fn nonempty_erofs_paths(paths: &[String]) -> Result<Vec<String>> {
+    let mut nonempty = Vec::new();
+    for path in paths {
+        if get_erofs_layer_size(path)? == 0 {
+            warn!(sl!(), "EROFS file {} is zero-length, skipping", path);
+        } else {
+            nonempty.push(path.clone());
+        }
+    }
+    if nonempty.is_empty() {
+        return Err(anyhow!(
+            "no valid EROFS files to create VMDK layout (all files are empty)"
+        ));
+    }
+    Ok(nonempty)
+}
+
 /// Create the per-container directory under the shared filesystem root.
 pub(crate) fn ensure_container_dir(sid: &str, cid: &str) -> Result<PathBuf> {
     let dir = PathBuf::from(kata_types::prefix_with_rootless_dir(
@@ -151,16 +236,11 @@ fn create_vmdk_config(erofs_paths: &[String]) -> Result<VmdkConfig> {
     let mut extents: Vec<ExtentInfo> = Vec::with_capacity(erofs_paths.len());
     let mut total_sectors: u64 = 0;
 
-    for erofs_path in erofs_paths {
+    for erofs_path in &nonempty_erofs_paths(erofs_paths)? {
         let metadata = fs::metadata(erofs_path)
             .context(format!("failed to stat EROFS file: {}", erofs_path))?;
 
         let file_size = metadata.len();
-        if file_size == 0 {
-            warn!(sl!(), "EROFS file {} is zero-length, skipping", erofs_path);
-            continue;
-        }
-
         let sectors = file_size.div_ceil(512);
 
         if file_size % 512 != 0 {
@@ -536,6 +616,8 @@ impl ErofsMultiLayerRootfs {
                         .filter(|(_, m)| m.fs_type.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE))
                         .collect();
                     let total_erofs_mounts = erofs_mounts_indexed.len();
+                    let lower_layout = erofs_lower_layout(rootfs_mounts)?
+                        .context("EROFS lower mount inventory is empty")?;
                     // dm-verity metadata path of each EROFS mount, keyed by mount index.
                     let mut dmverity_paths: HashMap<usize, String> = HashMap::new();
                     for (mount_idx, erofs_mount) in &erofs_mounts_indexed {
@@ -555,7 +637,7 @@ impl ErofsMultiLayerRootfs {
 
                     // GPT+VMDK mode: used for multiple independent erofs layer files
                     // or when dm-verity is present.
-                    if total_erofs_mounts > 1 || !dmverity_paths.is_empty() {
+                    if matches!(lower_layout, ErofsLowerLayout::GptVmdk(_)) {
                         info!(
                             sl!(),
                             "multi-layer erofs: using GPT+VMDK mode for {} independent layers",
@@ -564,27 +646,21 @@ impl ErofsMultiLayerRootfs {
 
                         let mut erofs_layers = Vec::new();
                         // Map: layer source path -> original mount index (for dm-verity lookup)
-                        let mut layer_source_to_mount_idx: HashMap<String, usize> = HashMap::new();
+                        let layer_source_to_mount_idx: HashMap<String, usize> =
+                            erofs_mounts_indexed
+                                .iter()
+                                .map(|(index, mount)| (mount.source.clone(), *index))
+                                .collect();
 
-                        for (mount_idx, erofs_mount) in &erofs_mounts_indexed {
-                            let layer_path = erofs_mount.source.clone();
+                        for layer_path in lower_layout.backing_paths()? {
                             let size_bytes = get_erofs_layer_size(&layer_path).context(format!(
                                 "gptdisk: failed to get size of EROFS layer: {}",
                                 layer_path
                             ))?;
 
-                            if size_bytes == 0 {
-                                warn!(
-                                    sl!(),
-                                    "gptdisk: EROFS layer {} is zero-length, skipping", layer_path
-                                );
-                                continue;
-                            }
-
                             let size_sectors = size_bytes.div_ceil(512);
                             let snapshot_id = extract_snapshot_id(&layer_path);
 
-                            layer_source_to_mount_idx.insert(layer_path.clone(), *mount_idx);
                             erofs_layers.push(ErofsLayer {
                                 path: layer_path,
                                 size_sectors,
@@ -750,19 +826,14 @@ impl ErofsMultiLayerRootfs {
                         );
 
                         // Collect all EROFS devices: source + `device=` options
-                        let mut erofs_devices = vec![mount.source.clone()];
-                        for opt in &mount.options {
-                            if let Some(device_path) = opt.strip_prefix("device=") {
-                                erofs_devices.push(device_path.to_string());
-                            }
-                        }
+                        let erofs_devices = lower_layout.paths();
 
                         info!(sl!(), "EROFS devices count: {}", erofs_devices.len());
 
                         // Build a merged VMDK layout from all EROFS devices.
                         // Multiple devices use VMDK; a single device remains Raw.
                         let (erofs_path, source) =
-                            generate_merged_erofs_vmdk(sid, cid, &erofs_devices)
+                            generate_merged_erofs_vmdk(sid, cid, erofs_devices)
                                 .await
                                 .context("failed to generate EROFS VMDK")?;
 
@@ -990,7 +1061,10 @@ pub fn is_erofs_multi_layer(rootfs_mounts: &[Mount]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_erofs_multi_layer, EROFS_ROOTFS_TYPE, RW_LAYER_ROOTFS_TYPE};
+    use super::{
+        erofs_lower_layout, is_erofs_multi_layer, ErofsLowerLayout, EROFS_ROOTFS_TYPE,
+        RW_LAYER_ROOTFS_TYPE,
+    };
     use kata_types::mount::Mount;
     use std::path::PathBuf;
 
@@ -1000,6 +1074,76 @@ mod tests {
             options: options.iter().map(|s| (*s).to_string()).collect(),
             destination: PathBuf::from("/"),
             ..Default::default()
+        }
+    }
+
+    fn erofs_mount(source: &str, options: &[&str]) -> Mount {
+        Mount {
+            source: source.into(),
+            ..mount(EROFS_ROOTFS_TYPE, options)
+        }
+    }
+
+    #[test]
+    fn lower_layout_uses_erofs_sources_and_device_order_only() {
+        assert!(erofs_lower_layout(&[mount("overlay", &[])])
+            .unwrap()
+            .is_none());
+        let raw = erofs_lower_layout(&[erofs_mount("/layers/raw", &["ro"])])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(raw, ErofsLowerLayout::Raw(ref path) if path == "/layers/raw"));
+        let mounts = [
+            mount("format/bind", &["ro"]),
+            erofs_mount("/layers/fsmeta", &["device=/layers/b", "device=/layers/a"]),
+        ];
+        let layout = erofs_lower_layout(&mounts).unwrap().unwrap();
+        assert!(matches!(layout, ErofsLowerLayout::Vmdk(_)));
+        assert_eq!(layout.paths(), ["/layers/fsmeta", "/layers/b", "/layers/a"]);
+    }
+
+    #[test]
+    fn gpt_backings_preserve_order_and_skip_empty_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = directory.path().join("a");
+        let b = directory.path().join("b");
+        let empty = directory.path().join("empty");
+        std::fs::write(&a, [1; 4096]).unwrap();
+        std::fs::write(&b, [2; 4096]).unwrap();
+        std::fs::write(&empty, []).unwrap();
+        let mounts = [
+            erofs_mount(b.to_str().unwrap(), &["ro"]),
+            erofs_mount(empty.to_str().unwrap(), &["ro"]),
+            erofs_mount(a.to_str().unwrap(), &["ro"]),
+            erofs_mount(b.to_str().unwrap(), &["ro"]),
+        ];
+        let layout = erofs_lower_layout(&mounts).unwrap().unwrap();
+        assert!(matches!(layout, ErofsLowerLayout::GptVmdk(_)));
+        assert_eq!(
+            layout.backing_paths().unwrap(),
+            [
+                b.to_str().unwrap(),
+                a.to_str().unwrap(),
+                b.to_str().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn verity_uses_gpt_and_gpt_rejects_unhandled_data_devices() {
+        let verity = "X-containerd.dmverity=/layers/a.dmverity";
+        assert!(matches!(
+            erofs_lower_layout(&[erofs_mount("/layers/a", &[verity])]).unwrap(),
+            Some(ErofsLowerLayout::GptVmdk(_))
+        ));
+        for mounts in [
+            vec![erofs_mount("/layers/a", &[verity, "device=/layers/data"])],
+            vec![
+                erofs_mount("/layers/a", &["device=/layers/data"]),
+                erofs_mount("/layers/b", &[]),
+            ],
+        ] {
+            assert!(erofs_lower_layout(&mounts).is_err());
         }
     }
 

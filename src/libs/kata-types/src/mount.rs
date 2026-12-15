@@ -89,7 +89,7 @@ pub fn kata_guest_sandbox_dir() -> String {
 }
 
 /// Information about a mount.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Mount {
     /// A device name, but can also be a file or directory name for bind mounts or a dummy.
     /// Path values for bind mounts are either absolute or relative to the bundle. A mount is a
