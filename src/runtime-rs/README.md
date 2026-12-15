@@ -91,12 +91,11 @@ State serialization to disk for sandbox recovery after restart. Stores `state.js
 
 ## Structured VMDK checkpoint artifacts
 
-The rootfs artifact layer can represent a read-only structured VMDK lower
-beside the existing raw writable upper. This is preparatory support only:
-VMDK checkpoint/restore remains rejected at the runtime boundary until a
-backend restore integration is supplied. In particular, QEMU's VMDK driver
-blocks the VM migration used for checkpoint capture. Backend descriptor
-creation and VMDK admission are separate changes.
+Cloud Hypervisor checkpoint/restore supports a read-only structured VMDK
+lower beside the existing raw writable upper. QEMU VMDK checkpoint/restore
+is rejected before freezing tasks because its VMDK driver blocks the VM
+migration used for capture. Dragonball VMDK checkpoint/restore remains
+unsupported. Raw-rootfs behavior on those backends is unchanged.
 
 The manifest stores ordered extents as backing indices, lengths, and offsets
 in 512-byte sectors. Backings are classified as externally referenced layers,
@@ -116,8 +115,11 @@ Helpers and bundled layers are pinned before VM capture, using open file
 descriptors and file identity metadata. Their copies are published after VM
 recovery through the existing rootfs finalization stage. Publication refuses
 to replace existing artifacts and rejects files changed since preparation.
-Restore reconstructs the structured source in private restore storage; it
-does not materialize a descriptor or attach the disk itself.
+Restore reconstructs the structured source in private restore storage.
+CLH then materializes the VMDK descriptor before invoking native VM restore,
+after validating its native disk association and saved read-only flat-VMDK
+settings. It preserves the saved native disk IDs, queue settings, other disk
+properties, and source CPU/memory topology checks.
 
 In reference mode, supply the existing restore-only RPC option
 `io.katacontainers.checkpoint.rootfs.immutable` with an ordered list of layer

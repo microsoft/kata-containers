@@ -575,7 +575,7 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
 }
 
 // Write the descriptor text file for a VMDK layout to the specified path
-fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
+pub(super) fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
     let descriptor = validate_vmdk_layout(vmdk)?
         .render_descriptor_with(|extent| Ok(extent.path_on_host.clone()))?;
 

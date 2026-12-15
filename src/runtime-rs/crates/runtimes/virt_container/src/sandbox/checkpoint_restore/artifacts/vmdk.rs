@@ -24,12 +24,57 @@ fn invalid(message: impl Into<String>) -> anyhow::Error {
 }
 
 pub(in crate::sandbox::checkpoint_restore) fn validate_backend(hypervisor: &str) -> Result<()> {
-    let message = if hypervisor == hypervisor::HYPERVISOR_QEMU {
-        "QEMU VMDK checkpoint/restore is unsupported: the VMDK driver blocks VM migration".into()
-    } else {
-        format!("VMDK checkpoint/restore requires backend restore integration for {hypervisor}")
+    match hypervisor {
+        hypervisor::HYPERVISOR_NAME_CH => Ok(()),
+        hypervisor::HYPERVISOR_QEMU => Err(CommonError::SandboxOperationUnsupported(
+            "QEMU VMDK checkpoint/restore is unsupported: the VMDK driver blocks VM migration"
+                .into(),
+        )
+        .into()),
+        other => Err(CommonError::SandboxOperationUnsupported(format!(
+            "VMDK checkpoint/restore is unsupported by hypervisor {other}"
+        ))
+        .into()),
+    }
+}
+
+pub(in crate::sandbox::checkpoint_restore) fn validate_source(
+    config: &hypervisor::BlockConfigModern,
+    backend: &str,
+) -> Result<()> {
+    let hypervisor::BlockSourceFormat::Vmdk(layout) = &config.source else {
+        return Ok(());
     };
-    Err(CommonError::SandboxOperationUnsupported(message).into())
+    validate_backend(backend)?;
+    if !config.is_readonly || config.driver_option != hypervisor::KATA_BLK_DEV_TYPE {
+        return Err(CommonError::SandboxOperationUnsupported(
+            "VMDK checkpoint/restore requires a readonly virtio-blk rootfs lower".into(),
+        )
+        .into());
+    }
+    if !Path::new(&config.path_on_host).is_absolute() {
+        return Err(invalid("VMDK descriptor path must be absolute"));
+    }
+    let geometry = validate_vmdk_layout(layout)?;
+    let mut checked = HashSet::new();
+    for extent in &layout.extents {
+        if extent.sectors == 0 {
+            return Err(invalid("VMDK extent is empty"));
+        }
+        if checked.insert(&extent.path_on_host) {
+            let pinned = PinnedImmutableRootfs::open(Path::new(&extent.path_on_host))?;
+            let required = geometry
+                .required_sectors_for(&extent.path_on_host)
+                .context("VMDK backing is absent from layout")?;
+            if required > pinned.size() / 512 {
+                return Err(invalid(format!(
+                    "VMDK backing {} is too short",
+                    extent.path_on_host
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn backing_name(position: usize, backing: usize) -> String {
@@ -422,6 +467,43 @@ mod tests {
                 task.task_id = format!("restored-{generation}");
             }
         }
+    }
+
+    #[test]
+    fn clh_source_requires_readonly_valid_backings_and_preserves_raw_backend_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let (layout, _, _) = fixture(&root.path().join("source"));
+        let config = BlockConfigModern {
+            path_on_host: root.path().join("reserved.vmdk").to_str().unwrap().into(),
+            source: BlockSourceFormat::Vmdk(layout),
+            is_readonly: true,
+            driver_option: hypervisor::KATA_BLK_DEV_TYPE.into(),
+            ..Default::default()
+        };
+        validate_source(&config, hypervisor::HYPERVISOR_NAME_CH).unwrap();
+        for case in 0..5 {
+            let mut config = config.clone();
+            match case {
+                0 => config.is_readonly = false,
+                1 => config.driver_option = "scsi".into(),
+                2 => config.path_on_host = "relative.vmdk".into(),
+                3 => config.source = BlockSourceFormat::Vmdk(Default::default()),
+                _ => {
+                    if let BlockSourceFormat::Vmdk(layout) = &mut config.source {
+                        layout.extents[0].sectors += 1;
+                    }
+                }
+            }
+            assert!(validate_source(&config, hypervisor::HYPERVISOR_NAME_CH).is_err());
+        }
+        let error = validate_source(&config, hypervisor::HYPERVISOR_QEMU).unwrap_err();
+        assert!(format!("{error:#}").contains("blocks VM migration"));
+        validate_source(&BlockConfigModern::default(), hypervisor::HYPERVISOR_QEMU).unwrap();
+        validate_source(
+            &BlockConfigModern::default(),
+            hypervisor::HYPERVISOR_DRAGONBALL,
+        )
+        .unwrap();
     }
 
     #[test]

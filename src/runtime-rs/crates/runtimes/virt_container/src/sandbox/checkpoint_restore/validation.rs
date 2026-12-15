@@ -629,22 +629,6 @@ async fn validate_checkpoint_device_inventory(
     initrd: &str,
 ) -> Result<()> {
     for device in devices {
-        if let DeviceType::BlockModern(block) = device {
-            if matches!(
-                block.lock().await.config.source,
-                hypervisor::BlockSourceFormat::Vmdk(_)
-            ) {
-                vmdk::validate_backend(hypervisor_name)?;
-            }
-        }
-    }
-    // Preserve the existing QEMU device allowlist. Cloud Hypervisor and
-    // Dragonball did not previously impose a VMM-side device allowlist.
-    if hypervisor_name != hypervisor::HYPERVISOR_QEMU {
-        return Ok(());
-    }
-
-    for device in devices {
         match device {
             DeviceType::Vsock(_)
             | DeviceType::HybridVsock(_)
@@ -652,7 +636,14 @@ async fn validate_checkpoint_device_inventory(
             | DeviceType::Network(_) => {}
             DeviceType::BlockModern(block) => {
                 let block = block.lock().await;
-                if block.config.path_on_host == initrd {
+                if matches!(block.config.source, hypervisor::BlockSourceFormat::Vmdk(_)) {
+                    vmdk::validate_source(&block.config, hypervisor_name)?;
+                    continue;
+                }
+                // Preserve the other backends' existing raw-device policy.
+                if hypervisor_name != hypervisor::HYPERVISOR_QEMU
+                    || block.config.path_on_host == initrd
+                {
                     continue;
                 }
 
@@ -674,6 +665,7 @@ async fn validate_checkpoint_device_inventory(
                     .into());
                 }
             }
+            _ if hypervisor_name != hypervisor::HYPERVISOR_QEMU => {}
             _ => {
                 return Err(CommonError::SandboxOperationUnsupported(format!(
                     "workload checkpoint/restore does not support external device {device}"
@@ -807,13 +799,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vmdk_checkpoint_remains_gated_before_backend_integration() {
+    async fn vmdk_checkpoint_accepts_clh_and_rejects_unsupported_backends() {
+        let directory = tempfile::tempdir().unwrap();
+        let layer = directory.path().join("layer.erofs");
+        fs::write(&layer, vec![0x11; 4096]).unwrap();
+        let descriptor = directory.path().join("not-materialized.vmdk");
+        let mut layout = kata_types::vmdk::VmdkConfig::default();
+        layout.push_extent(layer.to_str().unwrap(), 8, 0);
         let device = DeviceType::BlockModern(std::sync::Arc::new(tokio::sync::Mutex::new(
             BlockDeviceModern {
                 device_id: "lower".into(),
                 config: hypervisor::BlockConfigModern {
-                    path_on_host: "/reserved/not-materialized.vmdk".into(),
-                    source: hypervisor::BlockSourceFormat::Vmdk(Default::default()),
+                    path_on_host: descriptor.to_str().unwrap().into(),
+                    source: hypervisor::BlockSourceFormat::Vmdk(layout),
                     is_readonly: true,
                     driver_option: KATA_BLK_DEV_TYPE.into(),
                     ..Default::default()
@@ -821,9 +819,16 @@ mod tests {
                 ..Default::default()
             },
         )));
+        assert!(!descriptor.exists());
+        validate_checkpoint_device_inventory(
+            std::slice::from_ref(&device),
+            hypervisor::HYPERVISOR_NAME_CH,
+            "",
+        )
+        .await
+        .unwrap();
         for backend in [
             hypervisor::HYPERVISOR_QEMU,
-            hypervisor::HYPERVISOR_NAME_CH,
             hypervisor::HYPERVISOR_DRAGONBALL,
         ] {
             let error =
@@ -833,7 +838,7 @@ mod tests {
             let expected = if backend == hypervisor::HYPERVISOR_QEMU {
                 "blocks VM migration"
             } else {
-                "requires backend restore integration"
+                "unsupported by hypervisor"
             };
             assert!(format!("{error:#}").contains(expected));
         }
