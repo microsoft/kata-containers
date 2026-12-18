@@ -33,6 +33,7 @@ default MemAgentMemcgConfig := false
 default MemHotplugByProbeRequest := false
 default OnlineCPUMemRequest := true
 default PauseContainerRequest := false
+default PrepareBlockDeviceRemovalRequest := false
 default PrepareGuestMountRequest := false
 default ReadStreamRequest := false
 default RemoveContainerRequest := true
@@ -1797,6 +1798,10 @@ WriteStreamRequest if {
 
 GetDiagnosticDataRequest if {
     policy_data.request_defaults.GetDiagnosticDataRequest == true
+}
+
+PrepareBlockDeviceRemovalRequest if {
+    policy_data.request_defaults.PrepareBlockDeviceRemovalRequest == true
 }
 
 RemoveContainerRequest:= {"ops": ops, "allowed": true} if {
