@@ -41,7 +41,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// EROFS rootfs type identifier
 pub(crate) const EROFS_ROOTFS_TYPE: &str = "erofs";
@@ -501,7 +501,7 @@ pub(crate) struct ErofsMultiLayerRootfs {
     cri_name: String,
     container_id: String,
     guest_path: String,
-    device_ids: Vec<String>,
+    device_ids: Mutex<Vec<String>>,
     // Writable layer storage (upper layer), typically ext4 and optional when
     // the agent creates a /run-backed upper.
     rwlayer_storage: Option<Storage>,
@@ -1048,7 +1048,7 @@ impl ErofsMultiLayerRootfs {
             linear_disk,
             container_id: cid.to_string(),
             guest_path: container_path,
-            device_ids,
+            device_ids: Mutex::new(device_ids),
             rwlayer_storage,
             erofs_storages,
             vmdk_path,
@@ -1310,7 +1310,7 @@ impl Rootfs for ErofsMultiLayerRootfs {
     }
 
     async fn get_device_id(&self) -> Result<Option<String>> {
-        Ok(self.device_ids.first().cloned())
+        Ok(self.device_ids.lock().await.first().cloned())
     }
 
     async fn snapshot_host_id(&self) -> Option<String> {
@@ -1337,8 +1337,10 @@ impl Rootfs for ErofsMultiLayerRootfs {
         };
 
         let mut dm = device_manager.write().await;
-        for device_id in &self.device_ids {
+        let mut device_ids = self.device_ids.lock().await;
+        while let Some(device_id) = device_ids.first() {
             dm.try_remove_device(device_id).await?;
+            device_ids.remove(0);
         }
 
         if let Some(disk) = &self.linear_disk {
@@ -1688,7 +1690,7 @@ mod tests {
             cri_name: "workload".to_string(),
             container_id: "host-workload-id".to_string(),
             guest_path: "/run/kata-containers/workload/rootfs".to_string(),
-            device_ids: Vec::new(),
+            device_ids: Mutex::new(Vec::new()),
             rwlayer_storage: None,
             erofs_storages: Vec::new(),
             vmdk_path: Some(live_vmdk.clone()),
@@ -1797,7 +1799,7 @@ mod tests {
             linear_disk: None,
             container_id: "host-workload-id".to_string(),
             guest_path: "/run/kata-containers/workload/rootfs".to_string(),
-            device_ids: Vec::new(),
+            device_ids: Mutex::new(Vec::new()),
             rwlayer_storage: None,
             erofs_storages: Vec::new(),
             vmdk_path: Some(live_vmdk.clone()),
