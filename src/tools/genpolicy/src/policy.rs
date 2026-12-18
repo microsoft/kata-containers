@@ -1394,21 +1394,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn block_device_removal_policy_requires_opt_in() {
+    fn block_device_removal_policy_defaults() {
         let settings: serde_json::Value =
             serde_json::from_str(include_str!("../genpolicy-settings.json")).unwrap();
         let mut defaults = settings["request_defaults"].clone();
         let parsed: RequestDefaults = serde_json::from_value(defaults.clone()).unwrap();
-        assert!(!parsed.PrepareBlockDeviceRemovalRequest);
+        assert!(parsed.PrepareBlockDeviceRemovalRequest);
         defaults
             .as_object_mut()
             .unwrap()
             .remove("PrepareBlockDeviceRemovalRequest");
         let parsed: RequestDefaults = serde_json::from_value(defaults.clone()).unwrap();
         assert!(!parsed.PrepareBlockDeviceRemovalRequest);
-        defaults["PrepareBlockDeviceRemovalRequest"] = serde_json::Value::Bool(true);
+        defaults["PrepareBlockDeviceRemovalRequest"] = serde_json::Value::Bool(false);
         let parsed: RequestDefaults = serde_json::from_value(defaults).unwrap();
-        assert!(parsed.PrepareBlockDeviceRemovalRequest);
+        assert!(!parsed.PrepareBlockDeviceRemovalRequest);
     }
 
     fn pod_security_context(yaml: &str) -> pod::PodSecurityContext {

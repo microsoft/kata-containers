@@ -117,10 +117,11 @@ attachments to that disk, since a timed-out RPC may still complete in the guest.
 Shared disks are prepared only on their final reference.
 
 Deploy the updated runtime **and** agent (rebuild the guest image/initrd), and
-start a new sandbox. Agent-policy deployments must explicitly authorize
-`PrepareBlockDeviceRemovalRequest` in their policy (with genpolicy, set
-`request_defaults.PrepareBlockDeviceRemovalRequest` to `true` and regenerate);
-existing policies do not automatically allow the new operation.
+start a new sandbox. Agent policies must authorize
+`PrepareBlockDeviceRemovalRequest`. genpolicy's default settings allow it
+(`request_defaults.PrepareBlockDeviceRemovalRequest`); policies generated before
+this change, or from settings without that field, deny it and must be
+regenerated.
 This is not a replacement for the Linux
 virtio-blk surprise-removal fix, and it does not make arbitrary active raw-device
 users safe: callers must release all consumers before requesting removal.
