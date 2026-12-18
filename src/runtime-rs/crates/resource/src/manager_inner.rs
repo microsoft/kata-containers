@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use tokio::{runtime, sync::RwLock};
 
 use crate::{
+    block_device::GuestBlockDeviceRemoval,
     cdi_devices::{sort_options_by_pcipath, ContainerDevice, DeviceInfo},
     cgroups::{CgroupArgs, CgroupsResource},
     cpu_mem::{
@@ -77,9 +78,10 @@ impl ResourceManagerInner {
     ) -> Result<Self> {
         let topo_config = TopologyConfigInfo::new(&toml_config);
         // create device manager
-        let dev_manager = DeviceManager::new(hypervisor.clone(), topo_config.as_ref())
+        let mut dev_manager = DeviceManager::new(hypervisor.clone(), topo_config.as_ref())
             .await
             .context("failed to create device manager")?;
+        dev_manager.set_block_device_removal(Arc::new(GuestBlockDeviceRemoval(agent.clone())));
         let device_manager = Arc::new(RwLock::new(dev_manager));
 
         let cgroups_resource = CgroupsResource::new(sid, &toml_config)?;
@@ -1195,9 +1197,12 @@ impl Persist for ResourceManagerInner {
         let topo_config = TopologyConfigInfo::new(&args.config);
 
         let mem_resource = MemResource::default();
-        let device_manager = Arc::new(RwLock::new(
-            DeviceManager::new(resource_args.hypervisor.clone(), topo_config.as_ref()).await?,
-        ));
+        let mut dev_manager =
+            DeviceManager::new(resource_args.hypervisor.clone(), topo_config.as_ref()).await?;
+        dev_manager.set_block_device_removal(Arc::new(GuestBlockDeviceRemoval(
+            resource_args.agent.clone(),
+        )));
+        let device_manager = Arc::new(RwLock::new(dev_manager));
 
         let swap_resource = if resource_args
             .hypervisor
