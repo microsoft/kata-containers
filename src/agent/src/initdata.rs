@@ -12,6 +12,7 @@
 #[cfg(feature = "init-data")]
 use std::{os::unix::fs::FileTypeExt, path::Path};
 
+use crate::tee;
 use anyhow::{bail, Context, Result};
 use async_compression::tokio::bufread::GzipDecoder;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -132,6 +133,7 @@ pub async fn initialize_initdata(logger: &Logger) -> Result<Option<InitdataRetur
             logger,
             "Initdata device not found, skip initdata initialization"
         );
+        tee::verify_initdata_digest(&logger, None)?;
         return Ok(None);
     };
 
@@ -148,16 +150,18 @@ pub async fn initialize_initdata(logger: &Logger) -> Result<Option<InitdataRetur
     info!(logger, "Initdata version: {}", initdata.version());
     initdata.validate()?;
 
-    tokio::fs::write(INITDATA_TOML_PATH, &initdata_content)
-        .await
-        .context("write initdata toml failed")?;
-
     let _digest = match initdata.algorithm() {
         "sha256" => Sha256::digest(&initdata_content).to_vec(),
         "sha384" => Sha384::digest(&initdata_content).to_vec(),
         "sha512" => Sha512::digest(&initdata_content).to_vec(),
         others => bail!("Unsupported hash algorithm {others}"),
     };
+
+    tee::verify_initdata_digest(&logger, Some(&_digest))?;
+
+    tokio::fs::write(INITDATA_TOML_PATH, &initdata_content)
+        .await
+        .context("write initdata toml failed")?;
 
     if let Some(config) = initdata.get_coco_data(AA_CONFIG_KEY) {
         tokio::fs::write(AA_CONFIG_PATH, config)
