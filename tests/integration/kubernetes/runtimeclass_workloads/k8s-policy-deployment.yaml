@@ -31,7 +31,7 @@ spec:
         role: master
         tier: backend
     spec:
-      runtimeClassName: kata
+      
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000

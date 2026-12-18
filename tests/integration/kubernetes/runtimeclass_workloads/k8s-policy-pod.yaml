@@ -11,7 +11,7 @@ metadata:
   labels:
     some-test-label: label-value1
 spec:
-  runtimeClassName: kata
+  
   containers:
     - name: prometheus
       image: quay.io/prometheus/prometheus:latest

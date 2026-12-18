@@ -11,7 +11,7 @@ kind: Pod
 metadata:
   name: test-uds-shared-volume
 spec:
-  runtimeClassName: kata
+  
   restartPolicy: Never
   volumes:
   # The medium is pinned to Memory: a socket needs the tmpfs the agent creates

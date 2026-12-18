@@ -10,7 +10,7 @@ metadata:
   labels:
     app: tcp-liveness
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [1, 2, 3, 4, 6, 10, 11, 20, 26, 27]
   containers:

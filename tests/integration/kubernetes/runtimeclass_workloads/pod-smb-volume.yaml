@@ -11,7 +11,7 @@ kind: Pod
 metadata:
   name: smb-client-test
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: smb-client
     image: quay.io/kata-containers/alpine:3.22.0

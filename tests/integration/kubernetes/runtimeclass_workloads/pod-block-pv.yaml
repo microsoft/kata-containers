@@ -3,7 +3,7 @@ kind: Pod
 metadata:
   name: pod-block-pv
 spec:
-  runtimeClassName: kata
+  
   containers:
     - name: my-container
       image: quay.io/libpod/ubuntu:latest

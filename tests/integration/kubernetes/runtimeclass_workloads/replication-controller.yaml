@@ -17,7 +17,7 @@ spec:
       labels:
         app: nginx-rc-test
     spec:
-      runtimeClassName: kata
+      
       containers:
       - name: nginxtest
         image: ${NGINX_IMAGE}

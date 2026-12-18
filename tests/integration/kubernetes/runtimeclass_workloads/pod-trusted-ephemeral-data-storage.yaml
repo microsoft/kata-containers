@@ -10,7 +10,7 @@ spec:
     runAsUser: 0
     runAsGroup: 0
     supplementalGroups: [1, 2, 3, 4, 6, 10, 11, 20, 26, 27]
-  runtimeClassName: kata
+  
   restartPolicy: Never
   containers:
   - image: quay.io/kata-containers/alpine:3.22.1-cryptsetup

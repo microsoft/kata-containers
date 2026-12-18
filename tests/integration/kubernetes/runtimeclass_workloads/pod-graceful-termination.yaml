@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: graceful-termination-test
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:

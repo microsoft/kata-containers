@@ -9,7 +9,7 @@ metadata:
   name: set-keys-test
 spec:
   shareProcessNamespace: true
-  runtimeClassName: kata
+  
   containers:
     - name: first-test-container
       image: quay.io/prometheus/busybox:latest

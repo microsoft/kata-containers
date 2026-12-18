@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: memory-test
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: memory-test-ctr
     image: quay.io/kata-containers/sysbench-kata:latest

@@ -10,7 +10,7 @@ metadata:
     test: liveness
   name: liveness-exec
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:

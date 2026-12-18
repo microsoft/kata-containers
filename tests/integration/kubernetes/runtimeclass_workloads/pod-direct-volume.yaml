@@ -7,7 +7,7 @@ kind: Pod
 metadata:
   name: direct-volume
 spec:
-  runtimeClassName: kata
+  
   restartPolicy: Never
   containers:
   - name: test

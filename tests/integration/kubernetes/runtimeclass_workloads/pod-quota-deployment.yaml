@@ -17,7 +17,7 @@ spec:
       labels:
         purpose: quota-demo
     spec:
-      runtimeClassName: kata
+      
       securityContext:
         supplementalGroups: [10]
       containers:

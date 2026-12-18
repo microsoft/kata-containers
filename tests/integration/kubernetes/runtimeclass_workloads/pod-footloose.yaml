@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: footubuntu
 spec:
-  runtimeClassName: kata
+  
   volumes:
   - name: runv
     emptyDir:

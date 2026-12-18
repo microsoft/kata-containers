@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: custom-dns-test
 spec:
-  runtimeClassName: kata
+  
   containers:
     - name: test
       image: quay.io/prometheus/busybox:latest

@@ -9,7 +9,7 @@ kind: Pod
 metadata:
   name: privileged
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   restartPolicy: Never

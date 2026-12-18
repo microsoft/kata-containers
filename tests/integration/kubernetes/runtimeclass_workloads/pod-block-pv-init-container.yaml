@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: pod-block-pv-init-container
 spec:
-  runtimeClassName: kata
+  
   terminationGracePeriodSeconds: 0
   # The image's own groups, stated here so that a generated policy does not
   # depend on what a guest-pulled image reports.

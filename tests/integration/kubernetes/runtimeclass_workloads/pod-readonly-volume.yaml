@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: test-readonly-volume
 spec:
-  runtimeClassName: kata
+  
   restartPolicy: Never
   volumes:
   - name: shared-data

@@ -27,7 +27,7 @@ spec:
       labels:
         app: "confidential-unencrypted"
     spec:
-      runtimeClassName: kata
+      
       containers:
       - name: "confidential-unencrypted"
         image: ghcr.io/kata-containers/test-images:unencrypted-nightly

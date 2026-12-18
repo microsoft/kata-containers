@@ -9,7 +9,7 @@ metadata:
   name: configmap-volume-test-pod
 spec:
   terminationGracePeriodSeconds: 0
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:

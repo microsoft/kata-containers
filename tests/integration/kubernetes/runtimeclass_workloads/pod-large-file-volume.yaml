@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: test-large-file-volume
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   restartPolicy: Never

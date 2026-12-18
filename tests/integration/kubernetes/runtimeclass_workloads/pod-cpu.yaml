@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: constraints-cpu-test
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: first-cpu-container
     image: quay.io/prometheus/busybox:latest

@@ -9,7 +9,7 @@ metadata:
   name: busybox
 spec:
   shareProcessNamespace: true
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   initContainers:

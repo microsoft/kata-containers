@@ -10,7 +10,7 @@ metadata:
   labels:
     app: ip-family-server
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: nginx
     image: ${NGINX_IMAGE}
@@ -22,7 +22,7 @@ kind: Pod
 metadata:
   name: ip-family-client
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: busybox
     image: quay.io/prometheus/busybox:latest

@@ -16,7 +16,7 @@ spec:
       labels:
         jobgroup: jobtest
     spec:
-      runtimeClassName: kata
+      
       securityContext:
         supplementalGroups: [10]
       containers:

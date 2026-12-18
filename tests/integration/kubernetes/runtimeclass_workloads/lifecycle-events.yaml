@@ -9,7 +9,7 @@ kind: Pod
 metadata:
   name: handlers
 spec:
-  runtimeClassName: kata
+  
   containers:
   - name: handlers-container
     image: ${NGINX_IMAGE}

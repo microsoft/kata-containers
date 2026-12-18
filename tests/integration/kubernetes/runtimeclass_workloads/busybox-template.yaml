@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: POD_NAME
 spec:
-  runtimeClassName: kata
+  
   shareProcessNamespace: true
   securityContext:
     supplementalGroups: [10]

@@ -17,7 +17,7 @@ spec:
       labels:
         app: nginx
     spec:
-      runtimeClassName: kata
+      
       containers:
       - name: nginx
         image: ${NGINX_IMAGE}

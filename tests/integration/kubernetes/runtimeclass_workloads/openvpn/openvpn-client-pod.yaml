@@ -61,4 +61,4 @@ spec:
     hostPath:
       path: /dev/net/tun
       type: CharDevice
-  runtimeClassName: kata
+  

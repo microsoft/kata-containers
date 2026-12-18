@@ -8,7 +8,7 @@ kind: Pod
 metadata:
   name: optional-empty-config-test-pod
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:

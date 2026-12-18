@@ -9,7 +9,7 @@ kind: Pod
 metadata:
   name: pod-termination-log-fail
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   restartPolicy: Never

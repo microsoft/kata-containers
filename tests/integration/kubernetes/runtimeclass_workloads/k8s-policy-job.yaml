@@ -10,7 +10,7 @@ metadata:
 spec:
   template:
     spec:
-      runtimeClassName: kata
+      
       securityContext:
         supplementalGroups: [10]
       containers:

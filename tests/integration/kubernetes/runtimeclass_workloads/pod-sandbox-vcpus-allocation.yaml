@@ -11,7 +11,7 @@ metadata:
   annotations:
     io.katacontainers.config.hypervisor.default_vcpus: "0"
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:
@@ -30,7 +30,7 @@ metadata:
   annotations:
     io.katacontainers.config.hypervisor.default_vcpus: "0.75"
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:
@@ -50,7 +50,7 @@ metadata:
   annotations:
     io.katacontainers.config.hypervisor.default_vcpus: "0.75"
 spec:
-  runtimeClassName: kata
+  
   securityContext:
     supplementalGroups: [10]
   containers:
