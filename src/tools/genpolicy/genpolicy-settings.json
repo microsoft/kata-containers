@@ -409,6 +409,7 @@
         },
         "CloseStdinRequest": false,
         "GetDiagnosticDataRequest": false,
+        "PrepareBlockDeviceRemovalRequest": true,
         "ReadStreamRequest": false,
         "UpdateEphemeralMountsRequest": false,
         "WriteStreamRequest": false
