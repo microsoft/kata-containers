@@ -63,6 +63,12 @@ impl ContainerInner {
         self.init_process.process.container_id()
     }
 
+    /// Whether the container stopped but its volumes or rootfs could not all be released.
+    pub(crate) async fn cleanup_pending(&self) -> bool {
+        self.init_process.get_status().await == ProcessStatus::Stopped
+            && (!self.volumes.is_empty() || !self.rootfs.is_empty())
+    }
+
     pub(crate) async fn check_state(&self, states: Vec<ProcessStatus>) -> Result<()> {
         let state = self.init_process.get_status().await;
         if states.contains(&state) {
@@ -248,6 +254,18 @@ impl ContainerInner {
         // do not stop again when state stopped, may cause multi cleanup resource
         let state = self.init_process.get_status().await;
         if state == ProcessStatus::Stopped {
+            if process.process_type == ProcessType::Container && self.cleanup_pending().await {
+                let guest_id = self.init_process.agent_container_id().to_string();
+                return self
+                    .cleanup_container(
+                        &process.container_id.container_id,
+                        &guest_id,
+                        force,
+                        device_manager,
+                    )
+                    .await
+                    .context("retry container cleanup");
+            }
             return Ok(());
         }
 
@@ -461,14 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn rootfs_cleanup_propagates_errors_and_retains_only_failed_resources() {
-        let process = ContainerProcess::new("test-container", "").unwrap();
-        let process = Process::new(&process, 0, "", None, None, None, false);
-        let mut inner = ContainerInner::new(
-            Arc::new(agent::kata::KataAgent::new(Default::default())),
-            process,
-            slog::Logger::root(slog::Discard, slog::o!()),
-            None,
-        );
+        let (mut inner, dm) = test_container().await;
         let successful = Arc::new(RetryRootfs {
             fail: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
@@ -478,11 +489,6 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         inner.rootfs = vec![successful.clone(), retry.clone()];
-        let dm = RwLock::new(
-            DeviceManager::new(Arc::new(hypervisor::qemu::Qemu::new()), None)
-                .await
-                .unwrap(),
-        );
 
         let err = inner.clean_rootfs(&dm).await.unwrap_err();
         assert!(format!("{err:#}").contains("guest disk is busy"));
@@ -498,5 +504,43 @@ mod tests {
             .cleanup_container("test-container", "test-container", false, &dm)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_a_stopped_container_retries_pending_cleanup() {
+        let (mut inner, dm) = test_container().await;
+        let rootfs = Arc::new(RetryRootfs {
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        inner.rootfs = vec![rootfs.clone()];
+        inner.guest_removed = true;
+        inner.set_state(ProcessStatus::Stopped).await;
+        assert!(inner.cleanup_pending().await);
+
+        let process = ContainerProcess::new("test-container", "").unwrap();
+        inner.stop_process(&process, false, &dm).await.unwrap();
+        assert_eq!(rootfs.calls.load(Ordering::SeqCst), 1);
+        assert!(!inner.cleanup_pending().await);
+
+        inner.stop_process(&process, false, &dm).await.unwrap();
+        assert_eq!(rootfs.calls.load(Ordering::SeqCst), 1);
+    }
+
+    async fn test_container() -> (ContainerInner, RwLock<DeviceManager>) {
+        let process = ContainerProcess::new("test-container", "").unwrap();
+        let process = Process::new(&process, 0, "", None, None, None, false);
+        let inner = ContainerInner::new(
+            Arc::new(agent::kata::KataAgent::new(Default::default())),
+            process,
+            slog::Logger::root(slog::Discard, slog::o!()),
+            None,
+        );
+        let dm = RwLock::new(
+            DeviceManager::new(Arc::new(hypervisor::qemu::Qemu::new()), None)
+                .await
+                .unwrap(),
+        );
+        (inner, dm)
     }
 }
