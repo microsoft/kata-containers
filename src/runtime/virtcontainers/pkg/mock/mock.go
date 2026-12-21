@@ -277,6 +277,10 @@ func (p *HybridVSockTTRPCMockImp) AddSwapPath(ctx context.Context, req *pb.AddSw
 	return emptyResp, nil
 }
 
+func (p *HybridVSockTTRPCMockImp) PrepareBlockDeviceRemoval(ctx context.Context, req *pb.PrepareBlockDeviceRemovalRequest) (*gpb.Empty, error) {
+	return emptyResp, nil
+}
+
 func (p *HybridVSockTTRPCMockImp) MemAgentCompactSet(ctx context.Context, req *pb.MemAgentCompactConfig) (*gpb.Empty, error) {
 	return emptyResp, nil
 }

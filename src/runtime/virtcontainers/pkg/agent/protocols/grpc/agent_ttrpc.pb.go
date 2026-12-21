@@ -49,6 +49,7 @@ type AgentServiceService interface {
 	GetOOMEvent(context.Context, *GetOOMEventRequest) (*OOMEvent, error)
 	AddSwap(context.Context, *AddSwapRequest) (*emptypb.Empty, error)
 	AddSwapPath(context.Context, *AddSwapPathRequest) (*emptypb.Empty, error)
+	PrepareBlockDeviceRemoval(context.Context, *PrepareBlockDeviceRemovalRequest) (*emptypb.Empty, error)
 	GetVolumeStats(context.Context, *VolumeStatsRequest) (*VolumeStatsResponse, error)
 	ResizeVolume(context.Context, *ResizeVolumeRequest) (*emptypb.Empty, error)
 	SetPolicy(context.Context, *SetPolicyRequest) (*emptypb.Empty, error)
@@ -331,6 +332,13 @@ func RegisterAgentServiceService(srv *ttrpc.Server, svc AgentServiceService) {
 					return nil, err
 				}
 				return svc.AddSwapPath(ctx, &req)
+			},
+			"PrepareBlockDeviceRemoval": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req PrepareBlockDeviceRemovalRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.PrepareBlockDeviceRemoval(ctx, &req)
 			},
 			"GetVolumeStats": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
 				var req VolumeStatsRequest
@@ -688,6 +696,14 @@ func (c *agentserviceClient) AddSwap(ctx context.Context, req *AddSwapRequest) (
 func (c *agentserviceClient) AddSwapPath(ctx context.Context, req *AddSwapPathRequest) (*emptypb.Empty, error) {
 	var resp emptypb.Empty
 	if err := c.client.Call(ctx, "grpc.AgentService", "AddSwapPath", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *agentserviceClient) PrepareBlockDeviceRemoval(ctx context.Context, req *PrepareBlockDeviceRemovalRequest) (*emptypb.Empty, error) {
+	var resp emptypb.Empty
+	if err := c.client.Call(ctx, "grpc.AgentService", "PrepareBlockDeviceRemoval", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
