@@ -283,6 +283,13 @@ impl ContainerManager for VirtContainerManager {
         match process.process_type {
             ProcessType::Container => {
                 let mut containers = self.containers.write().await;
+                let pending = containers
+                    .get_mut(container_id)
+                    .ok_or_else(|| Error::ContainerNotFound(container_id.to_string()))?;
+                // Keep the container until its disks are released, or they stay attached.
+                if pending.cleanup_pending().await {
+                    pending.cleanup().await.context("retry container cleanup")?;
+                }
                 let mut c = containers
                     .remove(container_id)
                     .ok_or_else(|| Error::ContainerNotFound(container_id.to_string()))?;

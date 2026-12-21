@@ -866,6 +866,10 @@ impl Container {
         Ok(mounts)
     }
 
+    pub(crate) async fn cleanup_pending(&self) -> bool {
+        self.inner.read().await.cleanup_pending().await
+    }
+
     pub async fn cleanup(&mut self) -> Result<()> {
         let mut inner = self.inner.write().await;
         let device_manager = self.resource_manager.get_device_manager().await;
