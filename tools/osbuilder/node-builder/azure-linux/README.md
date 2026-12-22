@@ -212,6 +212,30 @@ config with `BUILD_TYPE=debug`:
 sudo make PACKAGE_VERSION=<distro-package-release> BUILD_TYPE=debug SHIM_USE_DEBUG_CONFIG=no all-confpods deploy-confpods
 ```
 
+### Faster debug builds
+
+Release builds link the runtime-rs shim with full link-time optimization
+(LTO) and a single codegen unit, which takes minutes after any change.
+With `BUILD_TYPE=debug`, the `package` target links it without full LTO
+and with 16 codegen units instead. The shim is less optimized but still
+built with the Cargo release profile. Kata-CC builds (`package-confpods`)
+keep the release settings. To keep them in a debug build too, set
+`FAST_DEBUG_BUILD=no` (default `yes`).
+
+Fast debug builds also skip building `kata-ctl`, a diagnostic tool that
+pods don't need, unless `BUILD_KATA_CTL=yes` (default `no`). When the
+build skips it, `deploy-package` doesn't install `kata-ctl` either, so any
+`kata-ctl` already installed on the node stays in place. Other builds
+always build `kata-ctl`.
+
+Pass these settings as make variables, not environment variables, since
+`sudo` drops environment variables:
+
+```shell
+make PACKAGE_VERSION=<distro-package-release> BUILD_TYPE=debug package
+sudo make PACKAGE_VERSION=<distro-package-release> BUILD_TYPE=debug deploy-package
+```
+
 ### Prevent redeploying the shim configuration
 
 If you're manually modifying the shim configuration directly on the host

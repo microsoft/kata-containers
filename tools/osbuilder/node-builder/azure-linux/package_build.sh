@@ -27,6 +27,27 @@ common_file="${script_dir}/common.sh"
 # shellcheck source=tools/osbuilder/node-builder/azure-linux/common.sh
 source "${common_file}"
 
+# Fast debug builds relink runtime-rs faster and skip kata-ctl. The Makefile sets BUILD_TYPE := release and only passes
+# BUILD_TYPE=debug to its recipes, with AGENT_BUILD_TYPE=debug, when it builds its debug branch, so a BUILD_TYPE
+# environment variable can't select them on its own. Kata-CC builds keep the release settings.
+fast_debug_build=no
+if [[ "${BUILD_TYPE:-}" == "debug" && "${AGENT_BUILD_TYPE}" == "debug" ]]; then
+	case "${FAST_DEBUG_BUILD-yes}" in
+	yes) [[ "${CONF_PODS}" == "yes" ]] || fast_debug_build=yes ;;
+	no) ;;
+	*) die "FAST_DEBUG_BUILD must be yes (default) or no, not '${FAST_DEBUG_BUILD}'" ;;
+	esac
+fi
+
+# Other builds always build kata-ctl, whatever BUILD_KATA_CTL they inherit
+build_kata_ctl=yes
+if [[ "${fast_debug_build}" == "yes" ]]; then
+	case "${BUILD_KATA_CTL:-no}" in
+	yes | no) build_kata_ctl="${BUILD_KATA_CTL:-no}" ;;
+	*) die "BUILD_KATA_CTL must be yes or no (default), not '${BUILD_KATA_CTL}'" ;;
+	esac
+fi
+
 runtime_go_make_flags=(
 	"SKIP_GO_VERSION_CHECK=1"
 	# Upstream defaults src/runtime to STATIC=yes on x86_64, which exports
@@ -67,6 +88,11 @@ runtime_rs_make_flags=(
 	"DEFSTATICSANDBOXWORKLOADVCPUS=1"
 )
 
+# Full LTO with a single codegen unit makes relinking runtime-rs take minutes after any change
+if [[ "${fast_debug_build}" == "yes" ]]; then
+	runtime_rs_make_flags+=("RELEASE_LTO=false" "RELEASE_CODEGEN_UNITS=16")
+fi
+
 # - for vanilla Kata we use the kernel binary and explicitly set DEFSTATICRESOURCEMGMT_CLH.
 # - for ConfPods the OpenVMM SNP config boots an IGVM (kernel and dm-verity cmdline inside)
 #   and already enables static resource management. The openvmm binary comes from its own
@@ -102,6 +128,10 @@ fi
 
 pushd "${repo_dir}" || exit
 
+# Tells deploy-package that this build skipped kata-ctl on purpose, cleared before any build
+kata_ctl_skipped="target/$(uname -m)-unknown-linux-gnu/release/kata-ctl.skipped"
+rm -f "${kata_ctl_skipped}"
+
 echo "Building runtime-go shim binary"
 pushd src/runtime/ || exit
 if [[ "${CONF_PODS}" == "yes" ]] || [[ "${OS_VERSION}" == "3.0" ]]; then
@@ -121,10 +151,17 @@ fi
 make "${runtime_rs_make_flags[@]}"
 popd || exit
 
-echo "Building kata-ctl binary"
-pushd src/tools/kata-ctl/ || exit
-make "${runtime_rs_make_flags[@]}"
-popd || exit
+if [[ "${build_kata_ctl}" == "yes" ]]; then
+	echo "Building kata-ctl binary"
+	pushd src/tools/kata-ctl/ || exit
+	make "${runtime_rs_make_flags[@]}"
+	popd || exit
+else
+	echo "Skipping kata-ctl binary in a fast debug build (BUILD_KATA_CTL=no)"
+	# So that deploy-package doesn't install an older one
+	rm -f "target/$(uname -m)-unknown-linux-gnu/release/kata-ctl"
+	touch "${kata_ctl_skipped}"
+fi
 
 create_debug_shim_config() {
 	local config_dir="$1"

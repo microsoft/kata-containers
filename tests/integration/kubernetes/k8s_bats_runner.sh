@@ -18,6 +18,9 @@
 K8S_TESTS_REQUIRING_GUEST_DEBUG=(
 	# Both runtimes only forward the dm-verity guest-console message in debug.
 	"both:k8s-measured-rootfs.bats"
+	# Both runtimes only forward the agent's start-up messages, from the guest
+	# console or agent.log_vport, in debug.
+	"both:k8s-confidential-initdata.bats"
 
 	# runtime-rs only forwards these image-rs agent errors over agent.log_vport
 	# when the hypervisor has debug enabled. The Go runtime exposes them without
