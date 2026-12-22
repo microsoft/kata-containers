@@ -9,6 +9,9 @@ overall Go and Rust product line coverage on open, reopen, and push.
 The [workflow](../../.github/workflows/runtime-coverage.yaml) counts covered
 lines divided by all instrumented lines across both runtimes, the agent,
 Dragonball, libraries, and product tools under `src` on Linux amd64.
+Like the Dragonball and runtime-rs test targets, coverage temporarily skips
+Rust tests with `bindgen` in their names because generated layout tests can
+abort on a null pointer dereference.
 LCOV merges the reports, excluding test helpers and CI tooling. Follow **Details** to download
 the combined HTML and LCOV reports. Failed or incomplete runs show `unavailable`.
 

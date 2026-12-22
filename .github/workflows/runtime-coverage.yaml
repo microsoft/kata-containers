@@ -55,9 +55,10 @@ jobs:
           make -C src/tools/kata-ctl src/ops/version.rs
           make -C src/tools/genpolicy src/version.rs
           sudo setfacl -m "u:$USER:rw" /dev/kvm
+          # Match Dragonball and runtime-rs until generated layout tests stop dereferencing null (4fb90d61a).
           cargo tarpaulin --engine llvm --workspace --ignore-tests \
             --exclude test-utils tests_utils kata-deploy kata-deploy-job-dispatcher \
-            --timeout 600 --out Lcov --output-dir coverage
+            --timeout 600 --out Lcov --output-dir coverage -- --skip bindgen
       - name: Combine product line coverage
         id: report
         shell: bash
