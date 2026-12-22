@@ -1,0 +1,103 @@
+name: Product coverage
+
+on:
+  pull_request:
+    branches: [msft-main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-coverage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: src/runtime/go.mod
+          cache-dependency-path: src/**/go.sum
+      - name: Install coverage tools and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl lcov protobuf-compiler libseccomp-dev libcap-dev libdevmapper-dev libsystemd-dev libssl-dev libclang-dev
+          go install github.com/jandelgado/gcov2lcov@v1.1.1
+          rustup component add llvm-tools-preview
+          cargo install cargo-tarpaulin --version 0.32.8 --locked
+      - name: Measure Go product modules
+        shell: bash
+        run: |
+          mkdir coverage
+          make -C src/runtime STATIC=no pkg/katautils/config-settings.go hook
+          for module in src/runtime src/tools/csi-kata-directvolume src/tools/log-parser; do
+            (
+              cd "$module"
+              profile="$RUNNER_TEMP/${module##*/}.out"
+              packages=$(go list ./... | grep -Ev '/(katatestutils|mockhook|mock|vcmock)$')
+              mapfile -t targets <<< "$packages"
+              go test -covermode=atomic -coverpkg=./... -coverprofile="$profile" "${targets[@]}"
+              gcov2lcov -use-absolute-source-path -infile "$profile" -outfile "$GITHUB_WORKSPACE/coverage/${module##*/}.info"
+            )
+          done
+      - name: Measure Rust workspace
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '1'
+          CARGO_INCREMENTAL: '0'
+          RUST_TEST_THREADS: '1'
+        run: |
+          make -C src/agent src/version.rs
+          make -C src/runtime-rs crates/shim/src/config.rs
+          make -C src/tools/kata-ctl src/ops/version.rs
+          make -C src/tools/genpolicy src/version.rs
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          # Match Dragonball and runtime-rs until generated layout tests stop dereferencing null (4fb90d61a).
+          cargo tarpaulin --engine llvm --workspace --ignore-tests \
+            --exclude test-utils tests_utils kata-deploy kata-deploy-job-dispatcher \
+            --timeout 600 --out Lcov --output-dir coverage -- --skip bindgen
+      - name: Combine product line coverage
+        id: report
+        shell: bash
+        run: |
+          go=(runtime tools/csi-kata-directvolume tools/log-parser)
+          rust=(agent runtime-rs dragonball libs tools/agent-ctl tools/kata-ctl tools/genpolicy tools/trace-forwarder)
+          filters=()
+          for dir in "${go[@]}"; do filters+=(--include "$PWD/src/$dir/*.go"); done
+          for dir in "${rust[@]}"; do filters+=(--include "$PWD/src/$dir/*.rs"); done
+          for dir in tests test test-utils katatestutils mockhook mock vcmock benches examples vendor target; do
+            filters+=(--exclude "*/$dir/*")
+          done
+          lcov -a coverage/runtime.info -a coverage/csi-kata-directvolume.info \
+            -a coverage/log-parser.info -a coverage/lcov.info \
+            "${filters[@]}" --exclude '*/mock*' --exclude '*_test.go' --exclude '*/build.rs' \
+            --ignore-errors unused -o coverage/product.info
+
+          for dir in "${go[@]}" "${rust[@]}"; do
+            if ! awk -v prefix="SF:$PWD/src/$dir/" '
+              /^SF:/ { selected = index($0, prefix) == 1 }
+              selected && /^DA:/ { found = 1; exit }
+              END { exit !found }
+            ' coverage/product.info; then
+              echo "::error::Missing product coverage for src/$dir"
+              exit 1
+            fi
+          done
+          total=$(awk -F: '
+            /^LF:/ { lines += $2 }
+            /^LH:/ { hits += $2 }
+            END { if (!lines) exit 1; printf "%.1f", 100 * hits / lines }
+          ' coverage/product.info)
+          genhtml coverage/product.info --output-directory coverage/html
+          echo "total=$total" >> "$GITHUB_OUTPUT"
+          echo "Overall product line coverage (Go + Rust): $total%" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: product-coverage-${{ github.run_attempt }}-${{ steps.report.outputs.total }}
+          path: |
+            coverage/product.info
+            coverage/html
+          if-no-files-found: error
