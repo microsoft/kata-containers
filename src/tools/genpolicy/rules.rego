@@ -42,6 +42,7 @@ default ResumeContainerRequest := false
 default SetGuestDateTimeRequest := false
 default SetIPTablesRequest := false
 default SetPolicyRequest := false
+default SetSandboxHostsRequest := false
 default SignalProcessRequest := true
 default StartContainerRequest := true
 default StartTracingRequest := false

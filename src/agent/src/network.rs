@@ -11,23 +11,12 @@ use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path;
 
-const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
+pub(crate) const KATA_GUEST_SANDBOX_DNS_FILE: &str = "/run/kata-containers/sandbox/resolv.conf";
 const GUEST_DNS_FILE: &str = "/etc/resolv.conf";
-const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
+pub(crate) const KATA_GUEST_SANDBOX_DIR: &str = "/run/kata-containers/sandbox";
 
 fn sl() -> slog::Logger {
     slog_scope::logger().new(o!("subsystem" => "network"))
-}
-
-pub fn setup_guest_hostname(hostname: &str) -> Result<()> {
-    if !hostname.is_empty() {
-        fs::create_dir_all(KATA_GUEST_SANDBOX_DIR)?;
-        fs::write(
-            path::Path::new(KATA_GUEST_SANDBOX_DIR).join("hostname"),
-            format!("{hostname}\n"),
-        )?;
-    }
-    Ok(())
 }
 
 // Validate the incoming mount against policy before replacing its source with
@@ -86,7 +75,7 @@ fn copy_sandbox_files_into(
 ) -> Result<()> {
     if let Some(mounts) = spec.mounts_mut() {
         for mount in mounts {
-            for filename in ["resolv.conf", "hostname"] {
+            for filename in ["resolv.conf", "hostname", "hosts"] {
                 let source = sandbox.join(filename);
                 let destination = path::Path::new("/etc").join(filename);
                 if mount.source().as_ref() != Some(&source)
@@ -171,6 +160,7 @@ fn do_setup_guest_dns(logger: Logger, dns_list: &[String], src: &str, dst: &str)
     fs::write(src, content)?;
 
     match fs::metadata(dst) {
+        Ok(metadata) if metadata.is_dir() => return Err(anyhow!("{dst} is a directory")),
         Ok(_) => (),
         // A guest without a resolver file has nothing to mount this on.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -200,7 +190,8 @@ mod tests {
         let second = tempdir().unwrap();
         let mut spec = Spec::default();
         let mut mounts = Vec::new();
-        for filename in ["resolv.conf", "hostname"] {
+        let filenames = ["resolv.conf", "hostname", "hosts"];
+        for filename in filenames {
             fs::write(sandbox.path().join(filename), "original\n").unwrap();
             mounts.push(
                 oci_spec::runtime::MountBuilder::default()
@@ -216,7 +207,7 @@ mod tests {
         let mut sibling = spec.clone();
         copy_sandbox_files_from(&mut spec, first.path(), sandbox.path()).unwrap();
         copy_sandbox_files_from(&mut sibling, second.path(), sandbox.path()).unwrap();
-        for (index, filename) in ["resolv.conf", "hostname"].iter().enumerate() {
+        for (index, filename) in filenames.iter().enumerate() {
             fs::write(first.path().join(filename), "changed\n").unwrap();
             assert_eq!(
                 fs::read_to_string(sandbox.path().join(filename)).unwrap(),
