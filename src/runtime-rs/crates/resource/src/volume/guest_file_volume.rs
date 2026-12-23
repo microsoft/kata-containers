@@ -1,0 +1,164 @@
+// Copyright (c) 2026 Microsoft Corporation
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+use std::path::Path;
+use std::sync::Arc;
+
+use agent::{Agent, SetSandboxHostsRequest};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use hypervisor::device::device_manager::DeviceManager;
+use kata_sys_util::mount::{get_mount_path, get_mount_type};
+use oci_spec::runtime as oci;
+use tokio::sync::RwLock;
+
+use super::Volume;
+
+const ETC_HOSTS: &str = "/etc/hosts";
+
+/// Destinations of the files the agent creates from the sandbox network
+/// configuration: /etc/hosts from SetSandboxHostsRequest, and the others from
+/// CreateSandboxRequest.
+const NETWORK_CONFIG_FILES: &[&str] = &[ETC_HOSTS, "/etc/hostname", "/etc/resolv.conf"];
+
+/// A bind mount whose source file gets created by the agent, instead of being
+/// copied from the host when there is no shared filesystem.
+///
+/// The mount reaches the agent without a source, so that the agent picks a
+/// guest file for it. The host does not send any file contents, except for
+/// the lines of the pod's hosts file.
+pub(crate) struct GuestFileVolume {
+    mount: oci::Mount,
+}
+
+impl GuestFileVolume {
+    pub(crate) async fn new(m: &oci::Mount, agent: Arc<dyn Agent>) -> Result<Self> {
+        if m.destination() == Path::new(ETC_HOSTS) {
+            let source = get_mount_path(m.source());
+            let content = tokio::fs::read_to_string(&source)
+                .await
+                .with_context(|| format!("read hosts file {source}"))?;
+
+            agent
+                .set_sandbox_hosts(SetSandboxHostsRequest {
+                    hosts: hosts_lines(&content),
+                })
+                .await
+                .context("set sandbox hosts")?;
+        }
+
+        let mut mount = m.clone();
+        mount.set_source(None);
+
+        Ok(Self { mount })
+    }
+}
+
+#[async_trait]
+impl Volume for GuestFileVolume {
+    fn get_volume_mount(&self) -> Result<Vec<oci::Mount>> {
+        Ok(vec![self.mount.clone()])
+    }
+
+    fn get_storage(&self) -> Result<Vec<agent::Storage>> {
+        Ok(vec![])
+    }
+
+    fn get_device_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn cleanup(&self, _device_manager: &RwLock<DeviceManager>) -> Result<()> {
+        // The agent removes the guest files; there are no host resources.
+        Ok(())
+    }
+}
+
+/// Whether the agent can create the source file of this mount by itself:
+/// either a network configuration file, or an empty file.
+pub(crate) fn is_guest_file_volume(m: &oci::Mount) -> bool {
+    if get_mount_type(m) != "bind" {
+        return false;
+    }
+
+    if NETWORK_CONFIG_FILES
+        .iter()
+        .any(|f| m.destination() == Path::new(f))
+    {
+        return true;
+    }
+
+    std::fs::metadata(get_mount_path(m.source()))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+}
+
+fn hosts_lines(content: &str) -> Vec<String> {
+    content.lines().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn mount(destination: &str, typ: &str, source: &Path) -> oci::Mount {
+        let mut m = oci::Mount::default();
+        m.set_destination(PathBuf::from(destination));
+        m.set_typ(Some(typ.to_string()));
+        m.set_source(Some(source.to_path_buf()));
+        m
+    }
+
+    #[test]
+    fn test_is_guest_file_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        let data = dir.path().join("data");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&data, "data").unwrap();
+
+        for destination in NETWORK_CONFIG_FILES {
+            assert!(is_guest_file_volume(&mount(destination, "bind", &data)));
+        }
+        assert!(is_guest_file_volume(&mount(
+            "/dev/termination-log",
+            "bind",
+            &empty
+        )));
+
+        // Files with contents still need to be copied, and the agent does not
+        // create directories.
+        assert!(!is_guest_file_volume(&mount("/data", "bind", &data)));
+        assert!(!is_guest_file_volume(&mount("/data", "bind", dir.path())));
+        assert!(!is_guest_file_volume(&mount(
+            "/missing",
+            "bind",
+            &dir.path().join("missing")
+        )));
+        assert!(!is_guest_file_volume(&mount("/etc/hosts", "tmpfs", &data)));
+    }
+
+    #[test]
+    fn test_hosts_lines() {
+        let content = "# Kubernetes-managed hosts file.\n\
+                       127.0.0.1\tlocalhost\n\
+                       10.244.0.5\tpod1\n\
+                       \n\
+                       # Entries added by HostAliases.\n\
+                       1.2.3.4\tfoo\tbar\n";
+
+        assert_eq!(
+            hosts_lines(content),
+            vec![
+                "# Kubernetes-managed hosts file.",
+                "127.0.0.1\tlocalhost",
+                "10.244.0.5\tpod1",
+                "",
+                "# Entries added by HostAliases.",
+                "1.2.3.4\tfoo\tbar",
+            ]
+        );
+    }
+}
