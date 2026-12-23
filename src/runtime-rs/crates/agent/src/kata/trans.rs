@@ -739,6 +739,8 @@ impl From<SetSandboxHostsRequest> for agent::SetSandboxHostsRequest {
     fn from(from: SetSandboxHostsRequest) -> Self {
         Self {
             hosts: from.hosts,
+            sandbox_name: from.sandbox_name,
+            sandbox_namespace: from.sandbox_namespace,
             ..Default::default()
         }
     }

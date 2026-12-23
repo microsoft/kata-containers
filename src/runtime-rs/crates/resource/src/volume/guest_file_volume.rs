@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
 use kata_sys_util::mount::{get_mount_path, get_mount_type};
+use kata_types::annotations::cri_containerd::{
+    SANDBOX_NAMESPACE_LABEL_KEY, SANDBOX_NAME_LABEL_KEY,
+};
 use oci_spec::runtime as oci;
 use tokio::sync::RwLock;
 
@@ -34,16 +37,29 @@ pub(crate) struct GuestFileVolume {
 }
 
 impl GuestFileVolume {
-    pub(crate) async fn new(m: &oci::Mount, agent: Arc<dyn Agent>) -> Result<Self> {
+    pub(crate) async fn new(
+        m: &oci::Mount,
+        spec: &oci::Spec,
+        agent: Arc<dyn Agent>,
+    ) -> Result<Self> {
         if m.destination() == Path::new(ETC_HOSTS) {
             let source = get_mount_path(m.source());
             let content = tokio::fs::read_to_string(&source)
                 .await
                 .with_context(|| format!("read hosts file {source}"))?;
 
+            let annotation = |key| {
+                spec.annotations()
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(key))
+                    .cloned()
+                    .unwrap_or_default()
+            };
             agent
                 .set_sandbox_hosts(SetSandboxHostsRequest {
                     hosts: hosts_lines(&content),
+                    sandbox_name: annotation(SANDBOX_NAME_LABEL_KEY),
+                    sandbox_namespace: annotation(SANDBOX_NAMESPACE_LABEL_KEY),
                 })
                 .await
                 .context("set sandbox hosts")?;

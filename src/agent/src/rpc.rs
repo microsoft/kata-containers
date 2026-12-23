@@ -1604,25 +1604,28 @@ impl agent_ttrpc::AgentService for AgentService {
         req: protocols::agent::SetSandboxHostsRequest,
     ) -> ttrpc::Result<Empty> {
         trace_rpc_call!(ctx, "set_sandbox_hosts", req);
-        is_allowed(&req).await?;
+        let policy_state = is_allowed_stateful(&req).await?;
 
-        let mut s = self.sandbox.lock().await;
-        match &s.hosts {
-            // The runtime sends the hosts file for each container, and it
-            // has to be the same each time.
-            Some(hosts) if *hosts == req.hosts => {}
-            Some(_) => {
-                return Err(ttrpc_error(
-                    ttrpc::Code::INVALID_ARGUMENT,
-                    "the sandbox hosts file cannot be changed",
-                ))
-            }
-            None => {
-                setup_guest_hosts(&req.hosts).map_ttrpc_err(same)?;
-                s.hosts = Some(req.hosts);
+        {
+            let mut s = self.sandbox.lock().await;
+            match &s.hosts {
+                // The runtime sends the hosts file for each container, and it
+                // has to be the same each time.
+                Some(hosts) if *hosts == req.hosts => {}
+                Some(_) => {
+                    return Err(ttrpc_error(
+                        ttrpc::Code::INVALID_ARGUMENT,
+                        "the sandbox hosts file cannot be changed",
+                    ))
+                }
+                None => {
+                    setup_guest_hosts(&req.hosts).map_ttrpc_err(same)?;
+                    s.hosts = Some(req.hosts);
+                }
             }
         }
 
+        policy_state.commit().await?;
         Ok(Empty::new())
     }
 

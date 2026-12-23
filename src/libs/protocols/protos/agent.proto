@@ -333,6 +333,11 @@ message SetSandboxHostsRequest {
 	// CreateSandboxRequest, because the host only learns about the hosts
 	// file from the container specs.
 	repeated string hosts = 1;
+	// Pod identity from the OCI annotations. Sandbox API pods supply it
+	// before their first CreateContainerRequest; Task API policy already
+	// knows it from the pause container.
+	string sandbox_name = 2;
+	string sandbox_namespace = 3;
 }
 
 message DestroySandboxRequest {

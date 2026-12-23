@@ -196,7 +196,7 @@ impl VolumeResource {
                 // Without a shared filesystem, the agent creates these files
                 // instead of receiving them through CopyFile.
                 Arc::new(
-                    guest_file_volume::GuestFileVolume::new(m, ctx.agent.clone())
+                    guest_file_volume::GuestFileVolume::new(m, spec, ctx.agent.clone())
                         .await
                         .with_context(|| format!("new guest file volume {m:?}"))?,
                 )

@@ -107,6 +107,8 @@ pub struct PodSpec {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     setHostnameAsFQDN: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostAliases: Option<Vec<HostAlias>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostNetwork: Option<bool>,
@@ -802,6 +804,40 @@ impl PodSpec {
         let mut spec = self.clone();
         spec.hostname = None;
         spec
+    }
+}
+
+/// See Reference / Kubernetes API / Workload Resources / Pod.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HostAlias {
+    ip: String,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostnames: Option<Vec<String>>,
+}
+
+impl PodSpec {
+    /// Fills in the pod-specific parts of the hosts file that kubelet writes.
+    pub fn fill_sandbox_hosts(&self, hosts: &mut policy::SandboxHosts) {
+        hosts.hostname = self
+            .hostnameOverride
+            .as_deref()
+            .or(self.hostname.as_deref())
+            .map(truncate_pod_hostname)
+            .unwrap_or_default()
+            .to_string();
+        hosts.subdomain = self.subdomain.clone().unwrap_or_default();
+
+        // In kubelet's format, as these lines get added to the hosts file.
+        hosts.aliases = self
+            .hostAliases
+            .iter()
+            .flatten()
+            .map(|alias| {
+                let names = alias.hostnames.clone().unwrap_or_default();
+                format!("{}\t{}", alias.ip, names.join("\t"))
+            })
+            .collect();
     }
 }
 

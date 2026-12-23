@@ -481,7 +481,6 @@ pub struct ClusterConfig {
     /// Runtime API used to create the pod sandbox. The generated policy only
     /// allows the requests and mount sources of that API. There is no default,
     /// and no value allowing both: a policy states which API its pods use.
-    #[serde(skip_serializing)]
     pub runtime_api: RuntimeApi,
 }
 
@@ -489,8 +488,7 @@ pub struct ClusterConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuntimeApi {
-    /// Task API (containerd podsandbox, CRI-O): a pause container is
-    /// created and system files are shared from the host.
+    /// Task API (containerd podsandbox, CRI-O): a pause container is created.
     Task,
     /// Sandbox API (containerd shim sandboxer): no pause container, and
     /// system files are written by the agent in the guest.
@@ -527,6 +525,33 @@ pub struct SandboxData {
     /// from each pod spec.
     #[serde(default)]
     pub hostname: String,
+
+    /// Expected contents of SetSandboxHostsRequest: the hosts file that
+    /// kubelet wrote for the pod.
+    #[serde(default)]
+    pub hosts: SandboxHosts,
+}
+
+/// Kubelet writes a fixed header, one line for each pod IP address naming the
+/// pod, and then the pod's hostAliases. Only the pod IP addresses are unknown
+/// when generating the policy.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SandboxHosts {
+    /// From the settings file.
+    pub header: Vec<String>,
+    /// From the settings file, for pods that specify a subdomain.
+    pub cluster_domain: String,
+
+    /// From the pod YAML. When empty, kubelet uses the pod name, which for
+    /// pods created from a template is known only from the policy state.
+    #[serde(default)]
+    pub hostname: String,
+    /// From the pod YAML.
+    #[serde(default)]
+    pub subdomain: String,
+    /// The lines kubelet writes for the pod's hostAliases.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -699,6 +724,9 @@ impl AgentPolicy {
 
         let mut sandbox = settings.sandbox.clone();
         sandbox.hostname = resource.get_sandbox_hostname(&settings.common.dns_label);
+        resource
+            .get_pod_spec()
+            .fill_sandbox_hosts(&mut sandbox.hosts);
 
         let policy_data = policy::PolicyData {
             containers: policy_containers,

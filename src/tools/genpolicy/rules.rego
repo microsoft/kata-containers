@@ -95,7 +95,7 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
     p_oci := p_container.OCI
 
     # check sandbox name and namespace
-    identity := allow_sandbox_identity(p_oci, i_oci, ops_builder)
+    identity := allow_sandbox_identity(p_oci, i_oci.Annotations[S_NAME_KEY], i_oci.Annotations[S_NAMESPACE_KEY], ops_builder)
 
     print("CreateContainerRequest: p Version =", p_oci.Version, "i Version =", i_oci.Version)
     p_oci.Version == i_oci.Version
@@ -161,15 +161,13 @@ allow_create_container_input if {
 # policy container. Returns the validated name and namespace, and the state
 # operations (appended to ops) that pin them for the remaining containers of
 # the pod.
-allow_sandbox_identity(p_oci, i_oci, ops) := result if {
+allow_sandbox_identity(p_oci, i_name, i_namespace, ops) := result if {
     p_name_re := p_oci.Annotations[S_NAME_KEY]
-    i_name := i_oci.Annotations[S_NAME_KEY]
     print("allow_sandbox_identity: p_name_re =", p_name_re, "i_name =", i_name)
     regex.match(p_name_re, i_name)
     add_name_to_state := state_allows("sandbox_name", i_name)
 
     p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
     print("allow_sandbox_identity: p_namespace =", p_namespace, "i_namespace =", i_namespace)
     # If there was no namespace on the original resource p_namespace is empty and we allow any namespace.
     p_namespace in ["", i_namespace]
@@ -1691,6 +1689,101 @@ allow_sandbox_hostname(i_hostname) if {
     p_hostname := policy_data.sandbox.hostname
     print("allow_sandbox_hostname: p_hostname =", p_hostname, "i_hostname =", i_hostname)
     regex.match(p_hostname, i_hostname)
+}
+
+# The hosts file kubelet wrote for the pod, line by line: a fixed header, one
+# line for each pod IP address naming the pod, then the pod's hostAliases. The
+# pod IP addresses are the only part unknown when generating the policy. The
+# pod name comes from the pause container or, on the Sandbox API, is validated
+# and pinned before the first workload container is created.
+SetSandboxHostsRequest := {"ops": identity.ops, "allowed": true} if {
+    p_hosts := policy_data.sandbox.hosts
+    i_hosts := input.hosts
+    print("SetSandboxHostsRequest: i_hosts =", i_hosts)
+
+    identity := sandbox_hosts_identity
+
+    hostname := sandbox_hostname(p_hosts.hostname, identity.name)
+    names := sandbox_host_names(hostname, p_hosts.subdomain, identity.namespace, p_hosts.cluster_domain)
+    aliases := sandbox_host_aliases(p_hosts.aliases)
+    print("SetSandboxHostsRequest: names =", names, "aliases =", aliases)
+
+    n_header := count(p_hosts.header)
+    n_header > 0
+    n_ips := count(i_hosts) - n_header - count(aliases)
+
+    # One pod IP address for each address family.
+    n_ips >= 1
+    n_ips <= 2
+
+    every i, line in i_hosts {
+        allow_sandbox_hosts_line(i, line, p_hosts.header, n_ips, names, aliases)
+    }
+    print("SetSandboxHostsRequest: true")
+}
+
+sandbox_hosts_identity := identity if {
+    policy_data.cluster_config.runtime_api == "task"
+    name := get_state_val("sandbox_name")
+    namespace := get_state_val("namespace")
+    identity := {"name": name, "namespace": namespace, "ops": []}
+}
+
+sandbox_hosts_identity := identity if {
+    policy_data.cluster_config.runtime_api == "sandbox"
+    get_state_val("sandbox_created") == true
+    name := input.sandbox_name
+    namespace := input.sandbox_namespace
+    regex.match("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", namespace)
+    # The generated policy has the same pod identity constraints on every container.
+    identity := allow_sandbox_identity(policy_data.containers[0].OCI, name, namespace, [])
+}
+
+sandbox_hostname(p_hostname, s_name) := p_hostname if {
+    p_hostname != ""
+}
+# Kubelet truncates the pod name to a valid hostname.
+sandbox_hostname(p_hostname, s_name) := trim_right(substring(s_name, 0, 63), "-.") if {
+    p_hostname == ""
+}
+
+sandbox_host_names(hostname, subdomain, namespace, domain) := [hostname] if {
+    subdomain == ""
+}
+sandbox_host_names(hostname, subdomain, namespace, domain) := [fqdn, hostname] if {
+    subdomain != ""
+    fqdn := concat(".", [hostname, subdomain, namespace, "svc", domain])
+}
+
+sandbox_host_aliases(aliases) := [] if {
+    count(aliases) == 0
+}
+sandbox_host_aliases(aliases) := array.concat(["", "# Entries added by HostAliases."], aliases) if {
+    count(aliases) > 0
+}
+
+allow_sandbox_hosts_line(i, line, header, n_ips, names, aliases) if {
+    i < count(header)
+    line == header[i]
+}
+allow_sandbox_hosts_line(i, line, header, n_ips, names, aliases) if {
+    i >= count(header)
+    i < count(header) + n_ips
+
+    fields := split(line, "\t")
+    allow_pod_ip(fields[0])
+    array.slice(fields, 1, count(fields)) == names
+}
+allow_sandbox_hosts_line(i, line, header, n_ips, names, aliases) if {
+    i >= count(header) + n_ips
+    line == aliases[i - count(header) - n_ips]
+}
+
+allow_pod_ip(ip) if {
+    is_ip(ip)
+}
+allow_pod_ip(ip) if {
+    regex.match("^[0-9a-fA-F:]*:[0-9a-fA-F:]*$", ip)
 }
 
 allow_exec(p_container, i_process) if {

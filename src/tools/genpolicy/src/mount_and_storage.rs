@@ -48,6 +48,14 @@ pub fn get_policy_mounts(
             let mut mount = s_mount.clone();
             adjust_termination_path(&mut mount, yaml_container);
 
+            let guest_file_mount = mount.source.is_empty()
+                && mount.type_.eq("bind")
+                && settings.guest_file_mounts.contains(&s_mount.destination);
+            if guest_file_mount {
+                // The agent picks the source of these mounts.
+                mount.source = "^$".to_string();
+            }
+
             if mount.source.is_empty() && mount.type_.eq("bind") {
                 if let Some(file_name) = Path::new(&mount.destination).file_name() {
                     if let Some(file_name) = file_name.to_str() {
@@ -62,7 +70,13 @@ pub fn get_policy_mounts(
                 if let Some(guest_source) =
                     settings.sandbox_api_mount_sources.get(&mount.destination)
                 {
-                    mount.source = guest_source.clone();
+                    mount.source = if guest_file_mount {
+                        // An explicit CRI mount is source-less without a shared filesystem.
+                        // The runtime can also synthesize a mount of the same template.
+                        format!("(?:^$|{guest_source})")
+                    } else {
+                        guest_source.clone()
+                    };
                 }
             }
 
