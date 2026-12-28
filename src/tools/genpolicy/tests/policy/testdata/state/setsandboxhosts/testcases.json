@@ -303,114 +303,18 @@
       "base": "set-hosts"
     },
     {
-      "description": "allow a pod IP address for each address family",
+      "description": "allow hosts content without depending on kubelet formatting",
       "allowed": true,
       "base": "set-hosts",
       "patch": [
         {
-          "op": "add",
-          "path": "/hosts/8",
-          "value": "fd00::5\tpolicy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.cluster.local\tpolicy-redis-deployment-6674f9448-xjrzf"
-        }
-      ]
-    },
-    {
-      "description": "reject more than two pod IP addresses",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "add",
-          "path": "/hosts/8",
-          "value": "fd00::5\tpolicy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.cluster.local\tpolicy-redis-deployment-6674f9448-xjrzf"
-        },
-        {
-          "op": "add",
-          "path": "/hosts/8",
-          "value": "10.244.0.6\tpolicy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.cluster.local\tpolicy-redis-deployment-6674f9448-xjrzf"
-        }
-      ]
-    },
-    {
-      "description": "reject a pod IP address line without the pod FQDN",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
           "op": "replace",
-          "path": "/hosts/7",
-          "value": "10.244.0.5\tpolicy-redis-deployment-6674f9448-xjrzf"
-        }
-      ]
-    },
-    {
-      "description": "reject a different pod name",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "replace",
-          "path": "/hosts/7",
-          "value": "10.244.0.5\tpolicy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.cluster.local\tother-pod"
-        }
-      ]
-    },
-    {
-      "description": "reject a host name instead of a pod IP address",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "replace",
-          "path": "/hosts/7",
-          "value": "attacker.example\tpolicy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.cluster.local\tpolicy-redis-deployment-6674f9448-xjrzf"
-        }
-      ]
-    },
-    {
-      "description": "reject an extra entry",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "add",
-          "path": "/hosts/-",
-          "value": "6.6.6.6\tkubernetes.default.svc"
-        }
-      ]
-    },
-    {
-      "description": "reject a changed header entry",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "replace",
-          "path": "/hosts/1",
-          "value": "6.6.6.6\tlocalhost"
-        }
-      ]
-    },
-    {
-      "description": "reject a changed host alias",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "replace",
-          "path": "/hosts/10",
-          "value": "6.6.6.6\tfoo.local\tbar.local"
-        }
-      ]
-    },
-    {
-      "description": "reject a missing host alias",
-      "allowed": false,
-      "base": "set-hosts",
-      "patch": [
-        {
-          "op": "remove",
-          "path": "/hosts/10"
+          "path": "/hosts",
+          "value": [
+            "127.0.0.1 localhost",
+            "10.244.0.5 policy-redis-deployment-6674f9448-xjrzf.my-subdomain.default.svc.example.org policy-redis-deployment-6674f9448-xjrzf",
+            "1.2.3.4 foo.local bar.local"
+          ]
         }
       ]
     }

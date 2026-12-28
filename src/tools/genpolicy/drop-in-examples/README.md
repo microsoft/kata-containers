@@ -34,6 +34,8 @@ Drop-ins are layered: `10-*` files set the platform base, `20-*` files overlay O
 
 The default `guest_file_mounts` list covers Rust runtimes without a shared filesystem. These mounts reach the agent without a source. Policies for runtimes that share or copy these files from the host should use the appropriate platform or Go runtime drop-in. With the Sandbox API, the agent receives the pod name and namespace with `SetSandboxHosts` before creating the first container and validates them against the policy.
 
+Genpolicy checks sandbox lifecycle and identity for `SetSandboxHosts`, not the host-provided `/etc/hosts` entries. The agent chooses the template path and rejects changes after the first successful write.
+
 By default, `guest_volumes.enabled` expects dm-verity-protected EROFS images for ConfigMap, Secret, projected, and Downward API volumes on `runtime-rs` without a shared filesystem. Use a non-confidential platform or Go runtime drop-in for runtimes that share or copy these volumes instead.
 
 Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.

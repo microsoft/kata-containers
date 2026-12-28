@@ -816,31 +816,6 @@ struct HostAlias {
     hostnames: Option<Vec<String>>,
 }
 
-impl PodSpec {
-    /// Fills in the pod-specific parts of the hosts file that kubelet writes.
-    pub fn fill_sandbox_hosts(&self, hosts: &mut policy::SandboxHosts) {
-        hosts.hostname = self
-            .hostnameOverride
-            .as_deref()
-            .or(self.hostname.as_deref())
-            .map(truncate_pod_hostname)
-            .unwrap_or_default()
-            .to_string();
-        hosts.subdomain = self.subdomain.clone().unwrap_or_default();
-
-        // In kubelet's format, as these lines get added to the hosts file.
-        hosts.aliases = self
-            .hostAliases
-            .iter()
-            .flatten()
-            .map(|alias| {
-                let names = alias.hostnames.clone().unwrap_or_default();
-                format!("{}\t{}", alias.ip, names.join("\t"))
-            })
-            .collect();
-    }
-}
-
 impl Container {
     pub async fn init(&mut self, config: &Config) {
         // Load container image properties from the registry.

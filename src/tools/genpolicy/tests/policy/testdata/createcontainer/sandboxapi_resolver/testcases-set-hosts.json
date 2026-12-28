@@ -45,18 +45,20 @@
       ]
     },
     {
-      "description": "reject invalid hosts without pinning the supplied namespace",
+      "description": "reject an invalid namespace without pinning it",
       "base": "set-hosts",
       "allowed": false,
       "patch": [
-        {"op": "replace", "path": "/sandbox_namespace", "value": "other"},
-        {"op": "replace", "path": "/hosts/7", "value": "10.244.0.5\tother-pod"}
+        {"op": "replace", "path": "/sandbox_namespace", "value": "Invalid"}
       ]
     },
     {
-      "description": "validate the hosts and pin the pod identity before creating a workload",
+      "description": "accept hosts and pin the pod identity before creating a workload",
       "base": "set-hosts",
-      "allowed": true
+      "allowed": true,
+      "patch": [
+        {"op": "replace", "path": "/hosts", "value": ["127.0.0.1 localhost", "10.244.0.5 gid-experiment"]}
+      ]
     },
     {
       "description": "reject a workload that does not match the pinned namespace",

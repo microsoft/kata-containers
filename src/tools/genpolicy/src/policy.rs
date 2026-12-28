@@ -548,33 +548,6 @@ pub struct SandboxData {
     /// from each pod spec.
     #[serde(default)]
     pub hostname: String,
-
-    /// Expected contents of SetSandboxHostsRequest: the hosts file that
-    /// kubelet wrote for the pod.
-    #[serde(default)]
-    pub hosts: SandboxHosts,
-}
-
-/// Kubelet writes a fixed header, one line for each pod IP address naming the
-/// pod, and then the pod's hostAliases. Only the pod IP addresses are unknown
-/// when generating the policy.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SandboxHosts {
-    /// From the settings file.
-    pub header: Vec<String>,
-    /// From the settings file, for pods that specify a subdomain.
-    pub cluster_domain: String,
-
-    /// From the pod YAML. When empty, kubelet uses the pod name, which for
-    /// pods created from a template is known only from the policy state.
-    #[serde(default)]
-    pub hostname: String,
-    /// From the pod YAML.
-    #[serde(default)]
-    pub subdomain: String,
-    /// The lines kubelet writes for the pod's hostAliases.
-    #[serde(default)]
-    pub aliases: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -747,9 +720,6 @@ impl AgentPolicy {
 
         let mut sandbox = settings.sandbox.clone();
         sandbox.hostname = resource.get_sandbox_hostname(&settings.common.dns_label);
-        resource
-            .get_pod_spec()
-            .fill_sandbox_hosts(&mut sandbox.hosts);
 
         let policy_data = policy::PolicyData {
             containers: policy_containers,
