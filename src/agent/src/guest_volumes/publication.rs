@@ -6,7 +6,7 @@
 //! Guest-side publication for a stable, read-only view of verified generations.
 //! The caller owns policy authorization and serializes against container removal.
 
-#[cfg(feature = "devicemapper")]
+#[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
 pub(super) mod lifecycle;
 
 use std::collections::BTreeSet;
@@ -70,7 +70,7 @@ impl Publication {
 
     /// The caller must request removal separately. A detached mount or a
     /// missing device node alone isn't proof that the device can be unplugged.
-    #[cfg(feature = "devicemapper")]
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
     pub(super) fn poll_retirement(&mut self) -> Result<Option<Generation>> {
         self.poll_retirement_with(kata_types::dmverity::is_dmverity_device_released)
     }

@@ -51,6 +51,7 @@ default StopTracingRequest := false
 default TtyWinResizeRequest := true
 default UpdateContainerRequest := false
 default UpdateEphemeralMountsRequest := false
+default UpdateWatchableVolumeRequest := false
 default UpdateInterfaceRequest := false
 default UpdateRoutesRequest := false
 default VolumeStatsRequest := false
@@ -1834,6 +1835,26 @@ get_state_container(container_id) := {"idx": idx, "p_container": p_container} if
     state[key] == container_id
 
     print("get_state_container: true")
+}
+
+UpdateWatchableVolumeRequest if {
+    container := get_state_container(input.container_id).p_container
+    some mount in container.OCI.Mounts
+    mount.destination == input.mount_path
+    mount.source == "$(guest-volume)"
+    "X-kata.watchable-configmap" in mount.options
+    allow_watchable_volume_operation
+}
+
+allow_watchable_volume_operation if {
+    input.revision == 0
+    is_null(input.replacement)
+}
+
+allow_watchable_volume_operation if {
+    input.revision > 1
+    is_guest_volume_storage(input.replacement)
+    allow_guest_volume_storage(input.replacement)
 }
 
 ExecProcessRequest if {

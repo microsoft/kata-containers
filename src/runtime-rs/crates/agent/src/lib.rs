@@ -25,8 +25,9 @@ pub use types::{
     ResizeVolumeRequest, Route, Routes, SetGuestDateTimeRequest, SetIPTablesRequest,
     SetIPTablesResponse, SetSandboxHostsRequest, SignalProcessRequest, StatsContainerResponse,
     Storage, TtyWinResizeRequest, UpdateContainerRequest, UpdateInterfaceRequest,
-    UpdateRoutesRequest, VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse,
-    WaitProcessRequest, WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
+    UpdateRoutesRequest, UpdateWatchableVolumeRequest, UpdateWatchableVolumeResponse,
+    VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse, WaitProcessRequest,
+    WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
 };
 
 use anyhow::Result;
@@ -79,6 +80,10 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
     async fn start_container(&self, req: ContainerID) -> Result<Empty>;
     async fn stats_container(&self, req: ContainerID) -> Result<StatsContainerResponse>;
     async fn update_container(&self, req: UpdateContainerRequest) -> Result<Empty>;
+    async fn update_watchable_volume(
+        &self,
+        req: UpdateWatchableVolumeRequest,
+    ) -> Result<UpdateWatchableVolumeResponse>;
 
     // process
     async fn exec_process(&self, req: ExecProcessRequest) -> Result<Empty>;

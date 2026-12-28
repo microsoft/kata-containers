@@ -33,6 +33,7 @@ default StopTracingRequest := true
 default TtyWinResizeRequest := true
 default UpdateContainerRequest := true
 default UpdateEphemeralMountsRequest := true
+default UpdateWatchableVolumeRequest := false
 default UpdateInterfaceRequest := true
 default UpdateRoutesRequest := true
 default WaitProcessRequest := true

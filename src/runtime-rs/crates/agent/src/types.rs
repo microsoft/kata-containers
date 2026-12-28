@@ -528,6 +528,22 @@ pub struct SetSandboxHostsRequest {
 }
 
 #[derive(PartialEq, Clone, Default)]
+pub struct UpdateWatchableVolumeRequest {
+    pub container_id: String,
+    pub mount_path: String,
+    /// Zero for a status poll; otherwise the next revision, starting at 2.
+    pub revision: u64,
+    pub replacement: Option<Storage>,
+}
+
+#[derive(PartialEq, Clone, Default)]
+pub struct UpdateWatchableVolumeResponse {
+    pub active_revision: u64,
+    /// Published revisions through this number are no longer in use.
+    pub released_through: u64,
+}
+
+#[derive(PartialEq, Clone, Default)]
 pub struct AgentDetails {
     pub version: String,
     pub init_daemon: bool,

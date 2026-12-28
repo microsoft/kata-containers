@@ -200,6 +200,30 @@ pub async fn pull_image(image: &str, bundle_path: PathBuf) -> Result<String> {
     Ok(image_bundle_path.as_path().display().to_string())
 }
 
+/// A static unsealed copy would hide subsequent watchable volume updates.
+#[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+pub async fn reject_sealed_volume_files(src: &Path) -> Result<()> {
+    let mut directories = vec![src.to_owned()];
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() {
+                anyhow::ensure!(
+                    !content_starts_with_prefix(&path, SEALED_SECRET_PREFIX)
+                        .await
+                        .with_context(|| format!("read watchable volume entry {path:?}"))?,
+                    "watchable ConfigMap volumes do not support sealed files"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Unseal the secret volume at `src` into `dst`, leaving `src` untouched.
 ///
 /// Returns false if nothing was sealed, in which case `dst` is not created and
@@ -209,16 +233,6 @@ pub async fn pull_image(image: &str, bundle_path: PathBuf) -> Result<String> {
 /// runtime ships it as an EROFS image, and it would fail quietly, leaving the
 /// container with the ciphertext.
 pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
-    unseal_volume(src, Some(dst)).await
-}
-
-/// A static unsealed copy would hide subsequent watchable volume updates.
-pub async fn reject_sealed_volume_files(src: &Path) -> Result<()> {
-    unseal_volume(src, None).await?;
-    Ok(())
-}
-
-async fn unseal_volume(src: &Path, dst: Option<&Path>) -> Result<bool> {
     if !src.exists() {
         bail!("sealed secret file {:?} does not exist", src);
     }
@@ -274,10 +288,6 @@ async fn unseal_volume(src: &Path, dst: Option<&Path>) -> Result<bool> {
 
         let sealed = match content_starts_with_prefix(&target_path, SEALED_SECRET_PREFIX).await {
             Ok(sealed) => sealed,
-            Err(e) if dst.is_none() => {
-                return Err(e)
-                    .with_context(|| format!("read watchable volume entry {target_path:?}"));
-            }
             Err(e) => {
                 debug!(
                     sl(),
@@ -292,8 +302,6 @@ async fn unseal_volume(src: &Path, dst: Option<&Path>) -> Result<bool> {
     if !entries.iter().any(|(_, _, sealed)| *sealed) {
         return Ok(false);
     }
-
-    let dst = dst.context("watchable ConfigMap volumes do not support sealed files")?;
 
     // The unsealed copy replaces the volume, and it only holds the files at
     // the top of the volume.
@@ -582,10 +590,15 @@ mod tests {
         assert_eq!(fs::read_to_string(volume.join("key-a")).unwrap(), "value-a");
     }
 
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
     #[tokio::test]
     async fn watchable_volume_rejects_sealed_files_before_requesting_unseal() {
         let tmp = tempdir().unwrap();
-        atomic_writer_volume(tmp.path(), &[("key", b"sealed.value")]);
+        let nested = tmp.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("key"), b"not-sealed.value").unwrap();
+        reject_sealed_volume_files(tmp.path()).await.unwrap();
+        fs::write(nested.join("key"), b"sealed.value").unwrap();
         let error = reject_sealed_volume_files(tmp.path()).await.unwrap_err();
         assert!(error.to_string().contains("do not support sealed files"));
     }

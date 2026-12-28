@@ -111,6 +111,10 @@ impl_agent!(
     signal_process | crate::SignalProcessRequest | crate::Empty | None,
     wait_process | crate::WaitProcessRequest | crate::WaitProcessResponse | Some(0),
     update_container | crate::UpdateContainerRequest | crate::Empty | None,
+    update_watchable_volume
+        | crate::UpdateWatchableVolumeRequest
+        | crate::UpdateWatchableVolumeResponse
+        | None,
     stats_container | crate::ContainerID | crate::StatsContainerResponse | None,
     pause_container | crate::ContainerID | crate::Empty | None,
     resume_container | crate::ContainerID | crate::Empty | None,

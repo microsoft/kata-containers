@@ -1006,6 +1006,31 @@ impl agent_ttrpc::AgentService for AgentService {
         Ok(Empty::new())
     }
 
+    async fn update_watchable_volume(
+        &self,
+        ctx: &TtrpcContext,
+        req: protocols::agent::UpdateWatchableVolumeRequest,
+    ) -> ttrpc::Result<protocols::agent::UpdateWatchableVolumeResponse> {
+        trace_rpc_call!(ctx, "update_watchable_volume", req);
+        let policy_state = is_allowed_stateful(&req).await?;
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        {
+            let result = crate::guest_volumes::update_watchable_volume(&self.sandbox, req)
+                .await
+                .map_ttrpc_err(same)?;
+            policy_state.commit().await?;
+            Ok(result)
+        }
+        #[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]
+        {
+            drop(policy_state);
+            Err(ttrpc_error(
+                ttrpc::Code::UNIMPLEMENTED,
+                "watchable volumes require devicemapper and agent policy",
+            ))
+        }
+    }
+
     async fn remove_container(
         &self,
         ctx: &TtrpcContext,
@@ -2838,7 +2863,6 @@ async fn cdh_handler_sealed_secrets(
             continue;
         };
         if watchable.is_some_and(|watchable| watchable.has_mount(m.destination())) {
-            confidential_data_hub::reject_sealed_volume_files(Path::new(source_path)).await?;
             continue;
         }
 

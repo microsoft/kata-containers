@@ -30,16 +30,14 @@ use crate::network::KATA_GUEST_SANDBOX_DIR;
 use crate::sandbox::Sandbox;
 use crate::storage::{multi_layer_erofs::is_dmverity_enabled, X_KATA_PREFIX};
 
-// Internal until the create and update paths can authorize the workload opt-in.
-#[cfg(any(feature = "devicemapper", test))]
-#[allow(dead_code)]
+#[cfg(any(all(feature = "devicemapper", feature = "agent-policy"), test))]
 mod publication;
 
 #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
 use publication::lifecycle::register_watchable_volumes;
 #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
 pub(crate) use publication::lifecycle::{
-    cleanup_watchable_volumes, PendingWatchableVolumes, WatchableVolumeSet,
+    cleanup_watchable_volumes, update_watchable_volume, PendingWatchableVolumes, WatchableVolumeSet,
 };
 
 #[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]

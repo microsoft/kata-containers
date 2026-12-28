@@ -34,6 +34,7 @@ service AgentService {
 	rpc WaitProcess(WaitProcessRequest) returns (WaitProcessResponse); // wait & reap like waitpid(2)
 	rpc UpdateContainer(UpdateContainerRequest) returns (google.protobuf.Empty);
 	rpc UpdateEphemeralMounts(UpdateEphemeralMountsRequest) returns (google.protobuf.Empty);
+	rpc UpdateWatchableVolume(UpdateWatchableVolumeRequest) returns (UpdateWatchableVolumeResponse);
 	rpc StatsContainer(StatsContainerRequest) returns (StatsContainerResponse);
 	rpc PauseContainer(PauseContainerRequest) returns (google.protobuf.Empty);
 	rpc ResumeContainer(ResumeContainerRequest) returns (google.protobuf.Empty);
@@ -79,6 +80,26 @@ service AgentService {
 	rpc GetVolumeStats(VolumeStatsRequest) returns (VolumeStatsResponse);
 	rpc ResizeVolume(ResizeVolumeRequest) returns (google.protobuf.Empty);
 	rpc SetPolicy(SetPolicyRequest) returns (google.protobuf.Empty);
+}
+
+message UpdateWatchableVolumeRequest {
+	string container_id = 1;
+	// Exact OCI destination of a watchable mount registered at create time.
+	string mount_path = 2;
+	// The initial generation is revision 1. Send the next revision with a
+	// replacement, or send zero and omit replacement to poll retirement.
+	uint64 revision = 3;
+	// A dedicated read-only EROFS block storage with no mount point.
+	// Retries of an attempted revision must send the same storage.
+	Storage replacement = 4;
+}
+
+message UpdateWatchableVolumeResponse {
+	uint64 active_revision = 1;
+	// All published revisions through this number are confirmed released by
+	// the guest kernel. Zero means none. This never acknowledges a revision
+	// that did not publish, even after a failed or cancelled request.
+	uint64 released_through = 2;
 }
 
 message CreateContainerRequest {

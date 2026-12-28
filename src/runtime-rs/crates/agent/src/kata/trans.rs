@@ -746,6 +746,27 @@ impl From<SetSandboxHostsRequest> for agent::SetSandboxHostsRequest {
     }
 }
 
+impl From<crate::UpdateWatchableVolumeRequest> for agent::UpdateWatchableVolumeRequest {
+    fn from(from: crate::UpdateWatchableVolumeRequest) -> Self {
+        Self {
+            container_id: from.container_id,
+            mount_path: from.mount_path,
+            revision: from.revision,
+            replacement: from_option(from.replacement),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<agent::UpdateWatchableVolumeResponse> for crate::UpdateWatchableVolumeResponse {
+    fn from(from: agent::UpdateWatchableVolumeResponse) -> Self {
+        Self {
+            active_revision: from.active_revision,
+            released_through: from.released_through,
+        }
+    }
+}
+
 impl From<GetGuestDetailsRequest> for agent::GuestDetailsRequest {
     fn from(from: GetGuestDetailsRequest) -> Self {
         Self {

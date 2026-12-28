@@ -18,6 +18,7 @@ type AgentServiceService interface {
 	WaitProcess(context.Context, *WaitProcessRequest) (*WaitProcessResponse, error)
 	UpdateContainer(context.Context, *UpdateContainerRequest) (*emptypb.Empty, error)
 	UpdateEphemeralMounts(context.Context, *UpdateEphemeralMountsRequest) (*emptypb.Empty, error)
+	UpdateWatchableVolume(context.Context, *UpdateWatchableVolumeRequest) (*UpdateWatchableVolumeResponse, error)
 	StatsContainer(context.Context, *StatsContainerRequest) (*StatsContainerResponse, error)
 	PauseContainer(context.Context, *PauseContainerRequest) (*emptypb.Empty, error)
 	ResumeContainer(context.Context, *ResumeContainerRequest) (*emptypb.Empty, error)
@@ -113,6 +114,13 @@ func RegisterAgentServiceService(srv *ttrpc.Server, svc AgentServiceService) {
 					return nil, err
 				}
 				return svc.UpdateEphemeralMounts(ctx, &req)
+			},
+			"UpdateWatchableVolume": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req UpdateWatchableVolumeRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.UpdateWatchableVolume(ctx, &req)
 			},
 			"StatsContainer": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
 				var req StatsContainerRequest
@@ -432,6 +440,14 @@ func (c *agentserviceClient) UpdateContainer(ctx context.Context, req *UpdateCon
 func (c *agentserviceClient) UpdateEphemeralMounts(ctx context.Context, req *UpdateEphemeralMountsRequest) (*emptypb.Empty, error) {
 	var resp emptypb.Empty
 	if err := c.client.Call(ctx, "grpc.AgentService", "UpdateEphemeralMounts", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *agentserviceClient) UpdateWatchableVolume(ctx context.Context, req *UpdateWatchableVolumeRequest) (*UpdateWatchableVolumeResponse, error) {
+	var resp UpdateWatchableVolumeResponse
+	if err := c.client.Call(ctx, "grpc.AgentService", "UpdateWatchableVolume", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

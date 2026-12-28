@@ -20,7 +20,7 @@ mod tests {
     use protocols::agent::{
         AddARPNeighborsRequest, CreateContainerRequest, CreateSandboxRequest, ExecProcessRequest,
         RemoveContainerRequest, SetSandboxHostsRequest, UpdateInterfaceRequest,
-        UpdateRoutesRequest,
+        UpdateRoutesRequest, UpdateWatchableVolumeRequest,
     };
     use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,7 @@ mod tests {
         UpdateInterfaceRequest(UpdateInterfaceRequest),
         UpdateRoutesRequest(UpdateRoutesRequest),
         AddARPNeighborsRequest(AddARPNeighborsRequest),
+        UpdateWatchableVolumeRequest(UpdateWatchableVolumeRequest),
     }
 
     impl Display for TestRequest {
@@ -109,6 +110,9 @@ mod tests {
                 TestRequest::UpdateInterfaceRequest(_) => write!(f, "UpdateInterfaceRequest"),
                 TestRequest::UpdateRoutesRequest(_) => write!(f, "UpdateRoutesRequest"),
                 TestRequest::AddARPNeighborsRequest(_) => write!(f, "AddARPNeighborsRequest"),
+                TestRequest::UpdateWatchableVolumeRequest(_) => {
+                    write!(f, "UpdateWatchableVolumeRequest")
+                }
             }
         }
     }
@@ -122,6 +126,7 @@ mod tests {
                     | Self::ExecProcessRequest(_)
                     | Self::RemoveContainerRequest(_)
                     | Self::SetSandboxHostsRequest(_)
+                    | Self::UpdateWatchableVolumeRequest(_)
             )
         }
     }

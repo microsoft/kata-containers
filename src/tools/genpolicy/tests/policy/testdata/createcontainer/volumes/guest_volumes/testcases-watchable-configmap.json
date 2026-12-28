@@ -1,5 +1,50 @@
 {
+  "bases": {
+    "poll": {
+      "kind": "UpdateWatchableVolumeRequest",
+      "request": {
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "mount_path": "/cm"
+      }
+    },
+    "replace": {
+      "kind": "UpdateWatchableVolumeRequest",
+      "request": {
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "mount_path": "/cm",
+        "revision": 2,
+        "replacement": {
+          "driver": "scsi",
+          "source": "0:8",
+          "fstype": "erofs",
+          "options": [
+            "ro",
+            "nosuid",
+            "nodev",
+            "noexec",
+            "X-kata.dmverity-enabled=true",
+            "X-kata.dmverity.roothash=4c2a2d2a8e1f3b5a9d0c7e6f5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928",
+            "X-kata.dmverity.hashoffset=8192",
+            "X-kata.dmverity.blocksize=4096",
+            "X-kata.dmverity.hashsize=4096",
+            "X-kata.dmverity.salt=0000000000000000000000000000000000000000000000000000000000000000"
+          ]
+        }
+      }
+    },
+    "remove": {
+      "kind": "RemoveContainerRequest",
+      "request": {
+        "container_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
   "cases": [
+    {
+      "description": "reject a status poll before container registration",
+      "allowed": false,
+      "base": "poll"
+    },
     {
       "description": "require the marker on the opted-in ConfigMap mount",
       "allowed": false,
@@ -31,6 +76,42 @@
       "patch": [
         {"op": "add", "path": "/OCI/Mounts/12/options/-", "value": "X-kata.watchable-configmap"}
       ]
+    },
+    {
+      "description": "allow a status poll for the registered ConfigMap",
+      "allowed": true,
+      "base": "poll"
+    },
+    {
+      "description": "allow a verified replacement for the registered ConfigMap",
+      "allowed": true,
+      "base": "replace"
+    },
+    {
+      "description": "reject a replacement for the unmarked Secret",
+      "allowed": false,
+      "base": "replace",
+      "patch": [
+        {"op": "replace", "path": "/mount_path", "value": "/secret"}
+      ]
+    },
+    {
+      "description": "reject replacement storage without a verity hash",
+      "allowed": false,
+      "base": "replace",
+      "patch": [
+        {"op": "remove", "path": "/replacement/options/5"}
+      ]
+    },
+    {
+      "description": "remove the registered container",
+      "allowed": true,
+      "base": "remove"
+    },
+    {
+      "description": "reject a poll after container removal",
+      "allowed": false,
+      "base": "poll"
     }
   ]
 }

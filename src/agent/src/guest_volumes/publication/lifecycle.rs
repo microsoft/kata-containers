@@ -12,6 +12,8 @@ use kata_types::dmverity::{destroy_partition_dmverity_device, is_dmverity_device
 use nix::mount::{mount, umount, umount2, MntFlags, MsFlags};
 use oci_spec::runtime::Mount;
 use protocols::agent::Storage;
+#[cfg(feature = "agent-policy")]
+use protocols::agent::{UpdateWatchableVolumeRequest, UpdateWatchableVolumeResponse};
 use slog::Logger;
 use tokio::sync::Mutex;
 #[cfg(feature = "agent-policy")]
@@ -38,6 +40,12 @@ pub(crate) struct WatchableVolume {
     closing: bool,
     view_mounted: bool,
     staging_mounted: bool,
+    #[cfg(feature = "agent-policy")]
+    active_revision: u64,
+    #[cfg(feature = "agent-policy")]
+    active_storage: Storage,
+    #[cfg(feature = "agent-policy")]
+    pending_storage: Option<Storage>,
 }
 
 #[cfg(feature = "agent-policy")]
@@ -148,6 +156,50 @@ pub(crate) fn cleanup_watchable_volumes(
     failure.map_or(Ok(()), Err)
 }
 
+#[cfg(feature = "agent-policy")]
+pub(crate) async fn update_watchable_volume(
+    sandbox: &Arc<Mutex<Sandbox>>,
+    req: UpdateWatchableVolumeRequest,
+) -> Result<UpdateWatchableVolumeResponse> {
+    kata_sys_util::validate::verify_id(&req.container_id)?;
+    let (mut volumes, logger) = {
+        let s = sandbox.lock().await;
+        ensure!(s.running, "sandbox is stopped");
+        ensure!(
+            s.containers.contains_key(&req.container_id),
+            "unknown container"
+        );
+        let volumes = s
+            .watchable_volumes
+            .get(&req.container_id)
+            .context("container has no watchable volumes")?;
+        let volumes = volumes
+            .clone()
+            .try_lock_owned()
+            .context("watchable volumes are busy")?;
+        (volumes, s.logger.clone())
+    };
+    let destination = Path::new(&req.mount_path);
+    ensure!(
+        volumes
+            .get_key_value(destination)
+            .is_some_and(|(path, _)| path.as_os_str() == destination.as_os_str()),
+        "unknown watchable mount {destination:?}"
+    );
+    let volume = volumes
+        .get_mut(destination)
+        .filter(|volume| !volume.closing)
+        .with_context(|| format!("no active watchable mount at {destination:?}"))?;
+    volume
+        .apply_update(
+            req.revision,
+            req.replacement.into_option(),
+            sandbox,
+            &logger,
+        )
+        .await
+}
+
 impl WatchableVolume {
     async fn new_in(
         volumes_dir: &Path,
@@ -166,7 +218,9 @@ impl WatchableVolume {
         let staging_dir = create_directory(&staging, logger)?;
         let staging_mount = mount_tmpfs(&staging, MsFlags::MS_PRIVATE, logger)?;
 
-        let publication = stage(&root, storage, sandbox, logger, |initial| {
+        #[cfg(feature = "agent-policy")]
+        let active_storage = storage.clone();
+        let publication = stage(&root, storage, None, sandbox, logger, |initial| {
             Publication::new(view.clone(), initial)
         })
         .await?;
@@ -183,6 +237,79 @@ impl WatchableVolume {
             closing: false,
             view_mounted: true,
             staging_mounted: true,
+            #[cfg(feature = "agent-policy")]
+            active_revision: 1,
+            #[cfg(feature = "agent-policy")]
+            active_storage,
+            #[cfg(feature = "agent-policy")]
+            pending_storage: None,
+        })
+    }
+
+    #[cfg(feature = "agent-policy")]
+    async fn apply_update(
+        &mut self,
+        revision: u64,
+        replacement: Option<Storage>,
+        sandbox: &Arc<Mutex<Sandbox>>,
+        logger: &Logger,
+    ) -> Result<UpdateWatchableVolumeResponse> {
+        if let Some(replacement) = replacement {
+            ensure!(
+                revision > 1,
+                "replacement revision must be greater than one"
+            );
+            if revision == self.active_revision {
+                ensure!(
+                    replacement == self.active_storage,
+                    "revision already published with different storage"
+                );
+            } else {
+                ensure!(
+                    self.active_revision.checked_add(1) == Some(revision),
+                    "replacement is not the next revision"
+                );
+                ensure!(
+                    self.publication.retired.is_none(),
+                    "previous generation is still retiring"
+                );
+                ensure!(
+                    replacement.driver != self.active_storage.driver
+                        || replacement.source != self.active_storage.source,
+                    "replacement must use a different device address"
+                );
+                check_watchable_volume_storage(&replacement)?;
+                if let Some(pending) = &self.pending_storage {
+                    ensure!(pending == &replacement, "a retry must use the same storage");
+                } else {
+                    // Reserve the association before an await, so cancellation cannot
+                    // let a later attachment claim the same revision.
+                    self.pending_storage = Some(replacement.clone());
+                }
+                // A retry must not create another mapping while rollback of
+                // the same attachment is still pending in the kernel.
+                let volume_id = self
+                    .root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("invalid watchable volume name")?;
+                let verity_name = format!("kata-verity-watch-{volume_id}-{revision}");
+                self.replace(replacement.clone(), Some(&verity_name), sandbox, logger)
+                    .await?;
+                self.active_storage = replacement;
+                self.pending_storage = None;
+                self.active_revision = revision;
+            }
+        } else {
+            ensure!(revision == 0, "a status poll must omit the revision");
+            self.retire(logger)?;
+        }
+        Ok(UpdateWatchableVolumeResponse {
+            active_revision: self.active_revision,
+            released_through: self
+                .active_revision
+                .saturating_sub(1 + u64::from(self.publication.retired.is_some())),
+            ..Default::default()
         })
     }
 
@@ -202,6 +329,7 @@ impl WatchableVolume {
     pub(super) async fn replace(
         &mut self,
         storage: Storage,
+        verity_name: Option<&str>,
         sandbox: &Arc<Mutex<Sandbox>>,
         logger: &Logger,
     ) -> Result<()> {
@@ -211,7 +339,7 @@ impl WatchableVolume {
             "previous generation is still retiring"
         );
         let publication = &mut self.publication;
-        stage(&self.root, storage, sandbox, logger, |next| {
+        stage(&self.root, storage, verity_name, sandbox, logger, |next| {
             publication.replace(next)
         })
         .await
@@ -260,6 +388,7 @@ impl WatchableVolume {
 async fn stage<T>(
     root: &Path,
     mut storage: Storage,
+    verity_name: Option<&str>,
     sandbox: &Arc<Mutex<Sandbox>>,
     logger: &Logger,
     publish: impl FnOnce(Generation) -> Result<T>,
@@ -289,7 +418,7 @@ async fn stage<T>(
         logger,
         sandbox,
         storage,
-        &format!("kata-verity-watch-{name}"),
+        verity_name.unwrap_or(&format!("kata-verity-watch-{name}")),
         destination.to_str().context("invalid publication path")?,
         |verity_device| {
             // The staging directory is empty after moving the mount.
@@ -569,6 +698,7 @@ mod tests {
 
     // Run as root in `unshare --mount --propagation private`. If host udev
     // doesn't create mapper nodes for the test, mask /run/udev in that namespace.
+    #[cfg(feature = "agent-policy")]
     #[tokio::test]
     #[ignore = "requires an isolated mount namespace, loop devices, mkfs.erofs and veritysetup"]
     async fn switches_propagated_erofs_and_confirms_kernel_release() {
@@ -624,23 +754,60 @@ mod tests {
         let mut old = fs::File::open(workload.join("key")).unwrap();
 
         let error = volume
-            .replace(invalid, &sandbox, &logger)
+            .replace(invalid.clone(), None, &sandbox, &logger)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("not a directory or regular file"));
         assert_eq!(fs::read_to_string(workload.join("key")).unwrap(), "old");
         assert_eq!(fs::read_dir(workload.join(GENERATIONS)).unwrap().count(), 1);
 
-        volume.replace(second, &sandbox, &logger).await.unwrap();
+        assert!(volume
+            .apply_update(3, Some(second.clone()), &sandbox, &logger)
+            .await
+            .is_err());
+        let published = volume
+            .apply_update(2, Some(second.clone()), &sandbox, &logger)
+            .await
+            .unwrap();
+        assert_eq!(
+            (published.active_revision, published.released_through),
+            (2, 0)
+        );
+        assert_eq!(
+            volume
+                .apply_update(2, Some(second), &sandbox, &logger)
+                .await
+                .unwrap(),
+            published
+        );
+        assert!(volume
+            .apply_update(2, Some(invalid.clone()), &sandbox, &logger)
+            .await
+            .is_err());
+        assert!(volume
+            .apply_update(3, Some(invalid), &sandbox, &logger)
+            .await
+            .is_err());
         assert_eq!(fs::read_to_string(workload.join("key")).unwrap(), "new");
-        assert!(volume.retire(&logger).unwrap().is_none());
+        assert_eq!(
+            volume
+                .apply_update(0, None, &sandbox, &logger)
+                .await
+                .unwrap(),
+            published
+        );
         assert_eq!(fs::read_dir(workload.join(GENERATIONS)).unwrap().count(), 1);
         let mut contents = String::new();
         old.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, "old");
         drop(old);
         for _ in 0..100 {
-            if volume.retire(&logger).unwrap().is_some() {
+            let status = volume
+                .apply_update(0, None, &sandbox, &logger)
+                .await
+                .unwrap();
+            assert_eq!(status.active_revision, 2);
+            if status.released_through == 1 {
                 drop(workload);
                 assert!(volume.cleanup(&logger).unwrap());
                 assert!(!volume.root.exists());

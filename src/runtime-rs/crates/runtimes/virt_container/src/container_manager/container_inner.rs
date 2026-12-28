@@ -498,6 +498,12 @@ mod tests {
         async fn signal_process(&self, _: agent::SignalProcessRequest) -> Result<agent::Empty> {
             Ok(agent::Empty::new())
         }
+        async fn update_watchable_volume(
+            &self,
+            _: agent::UpdateWatchableVolumeRequest,
+        ) -> Result<agent::UpdateWatchableVolumeResponse> {
+            unimplemented!()
+        }
 
         async fn create_sandbox(&self, _: agent::CreateSandboxRequest) -> Result<agent::Empty> {
             unimplemented!()

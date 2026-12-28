@@ -129,6 +129,10 @@ func (p *HybridVSockTTRPCMockImp) UpdateEphemeralMounts(ctx context.Context, req
 	return emptyResp, nil
 }
 
+func (p *HybridVSockTTRPCMockImp) UpdateWatchableVolume(ctx context.Context, req *pb.UpdateWatchableVolumeRequest) (*pb.UpdateWatchableVolumeResponse, error) {
+	return &pb.UpdateWatchableVolumeResponse{}, nil
+}
+
 func (p *HybridVSockTTRPCMockImp) RemoveContainer(ctx context.Context, req *pb.RemoveContainerRequest) (*gpb.Empty, error) {
 	return emptyResp, nil
 }

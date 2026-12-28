@@ -469,8 +469,7 @@ pub async fn add_storages(
 /// Validate the image on a private staging mount before moving it into the
 /// shared publication tree. Keep rollback armed until publication succeeds.
 /// An error is not a release acknowledgement: rollback may defer removal.
-#[cfg(feature = "devicemapper")]
-#[allow(dead_code)] // Called by the publication lifecycle, pending agent wiring.
+#[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
 pub(crate) async fn publish_verified_storage<T>(
     logger: &Logger,
     sandbox: &Arc<Mutex<Sandbox>>,
@@ -501,6 +500,9 @@ pub(crate) async fn publish_verified_storage<T>(
         .path
         .as_deref()
         .ok_or_else(|| anyhow!("generation mount was not staged"))?;
+    if crate::confidential_data_hub::is_cdh_client_initialized() {
+        crate::confidential_data_hub::reject_sealed_volume_files(Path::new(staging)).await?;
+    }
     nix::mount::mount(
         Some(staging),
         destination,

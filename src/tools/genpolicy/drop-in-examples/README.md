@@ -44,9 +44,14 @@ mapping container names to lists of mount destinations, for example
 `'{"app":["/etc/app-config"]}'`. Only whole-directory ConfigMap mounts with
 default propagation are eligible. Other mounts remain immutable by default.
 Watchable ConfigMap mounts do not support unsealing files.
-The annotation currently generates policy for the update marker. The agent
-can prepare a marked mount, but the runtime does not send the marker or
-publish live updates yet.
+The annotation generates policy for the update marker and limits
+`UpdateWatchableVolume` to the registered container and mount destination.
+The agent starts at revision 1 and accepts each replacement in order. A
+status poll confirms which published revisions the guest kernel has released.
+A failed or timed-out request is not permission to unplug a device. Retry
+the same revision with the same storage, or retain an unacknowledged device
+until VM teardown. The runtime does not send the marker or publish live
+updates yet.
 
 Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.
 
