@@ -13,6 +13,7 @@
 //!   directory with the mode and ownership of the corresponding image directory,
 //!   if present, like the volumes containerd creates for image VOLUME paths.
 //! - Any other such mount gets a new, empty file, owned by the container.
+//! The final mount sources have random names chosen by the agent.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use oci_spec::runtime::Spec;
+use rand::{rngs::SysRng, TryRng};
 use safe_path::scoped_join;
 
 use crate::network::{KATA_GUEST_SANDBOX_DIR, KATA_GUEST_SANDBOX_DNS_FILE};
@@ -112,7 +114,7 @@ fn do_setup_guest_file_mounts(
         return Ok(());
     };
 
-    for (index, m) in mounts.iter_mut().enumerate() {
+    for m in mounts {
         if m.typ().as_deref() != Some("bind") {
             continue;
         }
@@ -132,7 +134,6 @@ fn do_setup_guest_file_mounts(
         {
             let source = create_empty_dir(
                 &bundle_dir.join(EMPTY_DIRS_DIR),
-                index,
                 rootfs.as_deref(),
                 destination,
                 created,
@@ -164,7 +165,7 @@ fn do_setup_guest_file_mounts(
                 }
                 file
             }
-            None => create_empty_file(&bundle_dir.join(EMPTY_FILES_DIR), index, created)
+            None => create_empty_file(&bundle_dir.join(EMPTY_FILES_DIR), created)
                 .with_context(|| format!("create empty file for {destination:?}"))?,
         };
 
@@ -174,9 +175,16 @@ fn do_setup_guest_file_mounts(
     Ok(())
 }
 
+pub(crate) fn random_mount_source(dir: &Path) -> Result<PathBuf> {
+    let mut bytes = [0; 16];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .context("generate guest mount source name")?;
+    Ok(dir.join(format!("{:032x}", u128::from_be_bytes(bytes))))
+}
+
 fn create_empty_dir(
     dir: &Path,
-    index: usize,
     rootfs: Option<&Path>,
     destination: &Path,
     created: &mut Vec<PathBuf>,
@@ -197,7 +205,7 @@ fn create_empty_dir(
     }
 
     fs::create_dir_all(dir)?;
-    let path = dir.join(index.to_string());
+    let path = random_mount_source(dir)?;
     fs::create_dir(&path)?;
     created.push(path.clone());
 
@@ -209,10 +217,10 @@ fn create_empty_dir(
     Ok(path)
 }
 
-fn create_empty_file(dir: &Path, index: usize, created: &mut Vec<PathBuf>) -> Result<PathBuf> {
+fn create_empty_file(dir: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
 
-    let path = dir.join(index.to_string());
+    let path = random_mount_source(dir)?;
     let file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -222,7 +230,6 @@ fn create_empty_file(dir: &Path, index: usize, created: &mut Vec<PathBuf>) -> Re
     // Explicitly, because the mode used when creating the file is subject to
     // the umask.
     file.set_permissions(fs::Permissions::from_mode(EMPTY_FILE_MODE))?;
-
     Ok(path)
 }
 
@@ -373,37 +380,41 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(created.len(), 2);
         assert_eq!(
             sources(&spec),
-            vec![
+            [
                 Some(PathBuf::from("proc")),
-                Some(empty_dir.join("1")),
-                Some(empty_dir.join("2")),
+                Some(created[0].clone()),
+                Some(created[1].clone()),
             ]
         );
-        for name in ["1", "2"] {
-            let metadata = fs::metadata(empty_dir.join(name)).unwrap();
+        for path in &created {
+            assert_eq!(path.parent(), Some(empty_dir.as_path()));
+            let metadata = fs::metadata(path).unwrap();
             assert!(metadata.is_file());
             assert_eq!(metadata.len(), 0);
             assert_eq!(metadata.permissions().mode() & 0o777, EMPTY_FILE_MODE);
         }
-        assert_eq!(created, [empty_dir.join("1"), empty_dir.join("2")]);
-
         fs::write(&created[0], "preserve existing data").unwrap();
         let mut retry_files = Vec::new();
-        assert!(do_setup_guest_file_mounts(
+        do_setup_guest_file_mounts(
             &sandbox_dir,
             &resolv_conf,
             &bundle_dir,
             &mut retry,
             &mut retry_files,
         )
-        .is_err());
-        assert!(retry_files.is_empty());
+        .unwrap();
+        assert_eq!(retry_files.len(), 2);
+        assert!(retry_files.iter().all(|path| !created.contains(path)));
         assert_eq!(
             fs::read_to_string(&created[0]).unwrap(),
             "preserve existing data"
         );
+        crate::network::remove_sandbox_files(&created);
+        assert!(created.iter().all(|path| !path.exists()));
+        assert!(retry_files.iter().all(|path| path.is_file()));
     }
 
     #[test]
@@ -446,7 +457,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(created, [empty_dirs.join("0"), empty_dirs.join("1")]);
+        assert_eq!(created.len(), 2);
+        assert!(created
+            .iter()
+            .all(|path| path.parent() == Some(&empty_dirs)));
         assert_eq!(
             sources(&spec),
             [Some(created[0].clone()), Some(created[1].clone())]
@@ -469,14 +483,18 @@ mod tests {
         assert_eq!(source_metadata.gid(), image_metadata.gid());
 
         crate::network::remove_sandbox_files(&created);
+        assert!(created.iter().all(|path| !path.exists()));
+        let mut retry_dirs = Vec::new();
         do_setup_guest_file_mounts(
             &sandbox_dir,
             &sandbox_dir.join("resolv.conf"),
             &bundle_dir,
             &mut retry,
-            &mut Vec::new(),
+            &mut retry_dirs,
         )
         .unwrap();
+        assert_eq!(retry_dirs.len(), 2);
+        assert!(retry_dirs.iter().all(|path| !created.contains(path)));
     }
 
     #[test]
