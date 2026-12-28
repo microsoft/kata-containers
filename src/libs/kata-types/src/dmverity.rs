@@ -147,6 +147,19 @@ pub fn destroy_dmverity_device(verity_device_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the mapping is absent from the kernel, even if its device node
+/// disappeared earlier when deferred removal was requested.
+pub fn is_dmverity_device_released(verity_device_path: &str) -> Result<bool> {
+    let name = verity_device_path
+        .strip_prefix("/dev/mapper/")
+        .unwrap_or(verity_device_path);
+    let name = DmName::new(name)?;
+    let devices = DM::new()?
+        .list_devices()
+        .context("list device-mapper devices")?;
+    Ok(!devices.iter().any(|(device, _, _)| device.as_ref() == name))
+}
+
 /// Destroy a dm-verity device by its `/dev/mapper/` path.
 pub fn destroy_partition_dmverity_device(verity_device_path: &str, logger: &Logger) -> Result<()> {
     // The verity device path is /dev/mapper/<name> (as created by create_dm_dev_node).

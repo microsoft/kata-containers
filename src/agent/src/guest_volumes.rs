@@ -26,6 +26,10 @@ use crate::guest_files::random_mount_source;
 use crate::network::KATA_GUEST_SANDBOX_DIR;
 use crate::storage::{multi_layer_erofs::is_dmverity_enabled, X_KATA_PREFIX};
 
+// Kept separate until the update RPC can authorize callers against workload policy.
+#[allow(dead_code)]
+mod publication;
+
 const GUEST_VOLUMES_DIR: &str = "volumes";
 
 const EROFS_FS_TYPE: &str = "erofs";
