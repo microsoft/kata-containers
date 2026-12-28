@@ -44,14 +44,18 @@ mapping container names to lists of mount destinations, for example
 `'{"app":["/etc/app-config"]}'`. Only whole-directory ConfigMap mounts with
 default propagation are eligible. Other mounts remain immutable by default.
 Watchable ConfigMap mounts do not support unsealing files.
-The annotation generates policy for the update marker and limits
-`UpdateWatchableVolume` to the registered container and mount destination.
-The agent starts at revision 1 and accepts each replacement in order. A
-status poll confirms which published revisions the guest kernel has released.
-A failed or timed-out request is not permission to unplug a device. Retry
-the same revision with the same storage, or retain an unacknowledged device
-until VM teardown. The runtime does not send the marker or publish live
-updates yet.
+Use `runtime-rs` without a shared filesystem and an agent built with policy
+and device mapper support. Kata Deploy configures containerd to forward this
+annotation for Rust runtimes. On a manual install, add the annotation key
+to the runtime handler's `pod_annotations` list.
+
+After kubelet publishes a new ConfigMap payload, the runtime builds and attaches
+a fresh verified image. Reopening a file sees the new data after publication;
+an already-open file can keep the old image in use. The runtime waits for the
+guest to confirm release before unplugging that image, and coalesces updates
+while waiting. This does not guarantee the same file notification events as a
+native Kubernetes mount. The policy authorizes the mount and storage format,
+not a specific root hash.
 
 Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.
 

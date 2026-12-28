@@ -28,7 +28,7 @@ use tokio::sync::{OnceCell, RwLock};
 use tracing::instrument;
 
 use kata_sys_util::{hooks::HookStates, netns::NetnsGuard};
-use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
+use kata_types::annotations::{KATA_ANNO_CFG_RUNTIME_ENVD, KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS};
 
 use crate::container_manager::is_termination_signal;
 use crate::oom::CrioOomNotifier;
@@ -152,6 +152,17 @@ impl ContainerManager for VirtContainerManager {
             .get(KATA_ANNO_CFG_RUNTIME_ENVD)
             .map(String::as_str);
         crate::envd::inject_if_enabled(&mut spec, envd_request);
+        if let Some(mounts) = self
+            .sandbox_annotations
+            .get(KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS)
+        {
+            let mut annotations = spec.annotations().clone().unwrap_or_default();
+            annotations.insert(
+                KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS.to_owned(),
+                mounts.clone(),
+            );
+            spec.set_annotations(Some(annotations));
+        }
         if let Err(e) = container.create(spec, &self.sandbox_files).await {
             if let Err(inner_e) = container.cleanup().await {
                 warn!(sl!(), "failed to cleanup container {:?}", inner_e);

@@ -197,6 +197,9 @@ impl ContainerInner {
         let exit_status = self.get_exit_status().await;
         let _locked_exit_status = exit_status.read().await;
         info!(self.logger, "container terminated");
+        for volume in &self.volumes {
+            volume.stop_updates().await;
+        }
         if !self.removed_from_agent {
             let remove_request = agent::RemoveContainerRequest {
                 container_id: cid.to_string(),
@@ -359,7 +362,12 @@ impl ContainerInner {
         let mut first_err = None;
         while failed < self.volumes.len() {
             let v = self.volumes[failed].clone();
-            match v.cleanup(device_manager).await {
+            let cleanup = if v.requires_guest_release() && !self.removed_from_agent {
+                Err(anyhow!("agent has not confirmed watchable volume release"))
+            } else {
+                v.cleanup(device_manager).await
+            };
+            match cleanup {
                 Ok(()) => {
                     self.volumes.remove(failed);
                 }
@@ -662,6 +670,7 @@ mod tests {
         failures: usize,
         blocks_first: bool,
         cleanups: AtomicUsize,
+        requires_guest_release: bool,
     }
 
     impl FakeResource {
@@ -724,6 +733,9 @@ mod tests {
         }
         fn get_device_id(&self) -> Result<Option<String>> {
             unimplemented!()
+        }
+        fn requires_guest_release(&self) -> bool {
+            self.requires_guest_release
         }
         async fn cleanup(&self, _: &RwLock<DeviceManager>) -> Result<()> {
             FakeResource::cleanup(self).await
@@ -888,6 +900,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(agent.removed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn forced_cleanup_does_not_unplug_watchable_storage_before_guest_removal() {
+        let agent = Arc::new(FakeAgent {
+            remove_failures: 1,
+            ..Default::default()
+        });
+        let (mut inner, _) = new_container(agent).await;
+        let device_manager = new_device_manager().await;
+        let watchable = Arc::new(FakeResource {
+            requires_guest_release: true,
+            ..Default::default()
+        });
+        let ordinary = FakeResource::failing(0);
+        inner.volumes = vec![watchable.clone(), ordinary.clone()];
+
+        assert!(inner
+            .cleanup_container(CID, true, &device_manager)
+            .await
+            .is_err());
+        assert_eq!(watchable.cleanups(), 0);
+        assert_eq!(ordinary.cleanups(), 1);
+
+        inner
+            .cleanup_container(CID, true, &device_manager)
+            .await
+            .unwrap();
+        assert_eq!(watchable.cleanups(), 1);
+        assert_eq!(ordinary.cleanups(), 1);
     }
 
     #[tokio::test]

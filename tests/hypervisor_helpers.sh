@@ -134,8 +134,8 @@ function is_shared_fs_none_runtime_class() {
 
 # Runtime classes for which runtime-rs ships watchable volumes - configMaps,
 # secrets, projected and downward API volumes - as EROFS images protected by
-# dm-verity, rather than copying them into the guest. Changes made to these
-# volumes after the container started do not reach the guest.
+# dm-verity, rather than copying them into the guest. By default, changes
+# made after the container started do not reach the guest.
 function is_watchable_volume_image_runtime_class() {
 	local hypervisor="${1:-${KATA_HYPERVISOR}}"
 	[[ "${hypervisor}" == *-runtime-rs ]] && is_shared_fs_none_runtime_class "${hypervisor}"

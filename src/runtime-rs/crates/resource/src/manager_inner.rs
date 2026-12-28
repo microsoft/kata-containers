@@ -91,6 +91,7 @@ struct ResourceCleanupSteps {
     share_fs_mount: bool,
     swap: bool,
     ephemeral_disks: bool,
+    erofs_updates: bool,
 }
 
 impl ResourceManagerInner {
@@ -1239,6 +1240,13 @@ impl ResourceManagerInner {
             }
         }
 
+        if !steps.erofs_updates {
+            match self.volume_resource.cleanup_after_vm_exit().await {
+                Ok(()) => steps.erofs_updates = true,
+                Err(e) => errors.push(e.context("cleanup watchable ConfigMap images")),
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1247,6 +1255,10 @@ impl ResourceManagerInner {
             }
             Err(anyhow!("{} resource cleanup step(s) failed", errors.len()))
         }
+    }
+
+    pub(super) async fn stop_volume_updates(&self) {
+        self.volume_resource.stop_volume_updates().await;
     }
 
     pub async fn dump(&self) {

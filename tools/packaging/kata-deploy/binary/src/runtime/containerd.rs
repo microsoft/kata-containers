@@ -29,6 +29,12 @@ struct ContainerdRuntimeParams {
 }
 
 const DEFAULT_CONTAINER_ANNOTATIONS: &str = "[\"io.kubernetes.container.terminationMessage*\"]";
+const WATCHABLE_CONFIGMAP_ANNOTATION: &str = "io.katacontainers.watchable-configmap-mounts";
+
+fn watchable_configmap_annotation(shim: &str) -> Option<String> {
+    shim.ends_with("-runtime-rs")
+        .then(|| WATCHABLE_CONFIGMAP_ANNOTATION.to_owned())
+}
 
 fn format_toml_string_array(values: &[String]) -> String {
     let quoted: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
@@ -448,10 +454,9 @@ pub async fn configure_containerd_runtime(
         utils::get_kata_containers_config_path(shim, &config.dest_dir),
         configuration
     );
-    let pod_annotations = pod_annotations_for_kata_config(
-        Path::new(&kata_config_path),
-        &config.extra_pod_annotations_for(shim),
-    )?;
+    let mut extras = config.extra_pod_annotations_for(shim);
+    extras.extend(watchable_configmap_annotation(shim));
+    let pod_annotations = pod_annotations_for_kata_config(Path::new(&kata_config_path), &extras)?;
     let container_annotations = DEFAULT_CONTAINER_ANNOTATIONS.to_string();
 
     // Determine snapshotter if configured
@@ -533,6 +538,7 @@ pub async fn configure_custom_containerd_runtime(
         config.dest_dir, custom_runtime.handler, custom_runtime.base_config
     );
     let mut extras = config.extra_pod_annotations_for(&custom_runtime.handler);
+    extras.extend(watchable_configmap_annotation(&custom_runtime.base_config));
     // Variants are this install's own copy of a shim, so they inherit what the
     // chart asked for that shim. A user's custom runtime only shares its base
     // configuration, and gets what it was configured with.

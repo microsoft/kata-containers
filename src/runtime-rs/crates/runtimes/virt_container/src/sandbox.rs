@@ -1706,6 +1706,7 @@ impl Sandbox for VirtSandbox {
         // Cancel the OOM watcher before tearing down the VM so it exits
         // cleanly instead of hitting ECONNRESET/EOF on a closed channel.
         self.cancel_token.cancel();
+        self.resource_manager.stop_volume_updates().await;
 
         info!(sl!(), "begin stop sandbox");
         if !vmm_start_attempted {

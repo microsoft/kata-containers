@@ -288,6 +288,10 @@ impl ResourceManager {
         inner.cleanup().await
     }
 
+    pub async fn stop_volume_updates(&self) {
+        self.inner.read().await.stop_volume_updates().await;
+    }
+
     pub async fn has_passthrough_network_devices(&self) -> bool {
         let inner = self.inner.read().await;
         inner.has_passthrough_network_devices().await

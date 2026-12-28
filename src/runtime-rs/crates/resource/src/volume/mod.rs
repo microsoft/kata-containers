@@ -25,6 +25,8 @@ pub mod direct_volumes;
 pub use block_emptydir_volume::EphemeralDiskInfo;
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -32,10 +34,14 @@ use std::{
 use self::hugepage::{get_huge_page_limits_map, get_huge_page_option};
 use crate::{share_fs::ShareFs, volume::block_volume::is_block_volume};
 use agent::Agent;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use hypervisor::device::device_manager::DeviceManager;
 use kata_sys_util::{k8s::is_disk_empty_dir, mount::get_mount_options};
+use kata_types::{
+    annotations::KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS, k8s::container_name,
+    mount::KATA_WATCHABLE_CONFIGMAP_MOUNT,
+};
 use oci_spec::runtime as oci;
 use tokio::sync::RwLock;
 
@@ -56,6 +62,14 @@ pub trait Volume: Send + Sync {
     fn get_volume_mount(&self) -> Result<Vec<oci::Mount>>;
     fn get_storage(&self) -> Result<Vec<agent::Storage>>;
     fn get_device_id(&self) -> Result<Option<String>>;
+    fn requires_guest_release(&self) -> bool {
+        false
+    }
+    async fn start_updates(&self, _d: Arc<RwLock<DeviceManager>>, _agent: Arc<dyn Agent>) {}
+    async fn stop_updates(&self) {}
+    async fn cleanup_after_vm_exit(&self) -> Result<()> {
+        Ok(())
+    }
     async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()>;
 }
 
@@ -64,6 +78,7 @@ pub struct VolumeResourceInner {
     volumes: Vec<Arc<dyn Volume>>,
     direct_volumes: Vec<Weak<DirectVolume>>,
     ephemeral_disks: block_emptydir_volume::EphemeralDisks,
+    updates_stopped: bool,
 }
 
 #[derive(Default)]
@@ -116,9 +131,26 @@ impl VolumeResource {
         let emptydir_mode = ctx.emptydir_mode;
         let fs_sharing_supported = ctx.fs_sharing_supported;
         let oci_mounts = &spec.mounts().clone().unwrap_or_default();
+        let watchable = watchable_mounts(spec, oci_mounts, share_fs.is_none())?;
         info!(sl!(), " oci mount is : {:?}", oci_mounts.clone());
         // handle mounts
         for m in oci_mounts {
+            if watchable.contains(m.destination().as_path()) {
+                // Register before sandbox shutdown can collect and join watchers.
+                let mut inner = self.inner.write().await;
+                ensure!(
+                    !inner.updates_stopped,
+                    "sandbox has stopped ConfigMap updates"
+                );
+                let volume: Arc<dyn Volume> = Arc::new(
+                    erofs_volume::ErofsVolume::new(d, m, sid, cid, true)
+                        .await
+                        .with_context(|| format!("new watchable ConfigMap volume {m:?}"))?,
+                );
+                inner.volumes.push(volume.clone());
+                volumes.push(volume);
+                continue;
+            }
             let mut direct_volume_ref = None;
             let read_only = get_mount_options(m.options()).iter().any(|opt| opt == "ro");
             let volume: Arc<dyn Volume> = if shm_volume::is_shm_volume(m) {
@@ -208,7 +240,7 @@ impl VolumeResource {
                 // Without a shared filesystem, watchable volumes reach the
                 // guest as verified EROFS images instead of through CopyFile.
                 Arc::new(
-                    erofs_volume::ErofsVolume::new(d, m, sid, cid)
+                    erofs_volume::ErofsVolume::new(d, m, sid, cid, false)
                         .await
                         .with_context(|| format!("new erofs volume {m:?}"))?,
                 )
@@ -287,6 +319,7 @@ impl VolumeResource {
                 volumes: Vec::new(),
                 direct_volumes: Vec::new(),
                 ephemeral_disks: block_emptydir_volume::EphemeralDisks::restore(ephemeral_disks),
+                updates_stopped: false,
             })),
             volume_manager: Arc::new(VolumeManager::new()),
         }
@@ -306,6 +339,25 @@ impl VolumeResource {
         self.inner.read().await.ephemeral_disks.cleanup()
     }
 
+    pub(crate) async fn stop_volume_updates(&self) {
+        let volumes = {
+            let mut inner = self.inner.write().await;
+            inner.updates_stopped = true;
+            inner.volumes.clone()
+        };
+        for volume in volumes {
+            volume.stop_updates().await;
+        }
+    }
+
+    pub(crate) async fn cleanup_after_vm_exit(&self) -> Result<()> {
+        self.stop_volume_updates().await;
+        for volume in self.inner.read().await.volumes.clone() {
+            volume.cleanup_after_vm_exit().await?;
+        }
+        Ok(())
+    }
+
     pub async fn dump(&self) {
         let inner = self.inner.read().await;
         for v in &inner.volumes {
@@ -317,6 +369,64 @@ impl VolumeResource {
             );
         }
     }
+}
+
+fn watchable_mounts<'a>(
+    spec: &oci::Spec,
+    mounts: &'a [oci::Mount],
+    guest_volumes: bool,
+) -> Result<BTreeSet<&'a Path>> {
+    for mount in mounts {
+        ensure!(
+            !mount
+                .options()
+                .iter()
+                .flatten()
+                .any(|opt| opt == KATA_WATCHABLE_CONFIGMAP_MOUNT),
+            "{KATA_WATCHABLE_CONFIGMAP_MOUNT} is reserved for runtime-generated mounts"
+        );
+    }
+    let Some(annotation) = spec
+        .annotations()
+        .as_ref()
+        .and_then(|annotations| annotations.get(KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS))
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let mut requested: BTreeMap<String, Vec<String>> = serde_json::from_str(annotation)
+        .with_context(|| format!("parse {KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS}"))?;
+    let name = container_name(spec);
+    let mut selected = BTreeSet::new();
+    for destination in requested.remove(&name).unwrap_or_default() {
+        ensure!(
+            guest_volumes,
+            "watchable ConfigMaps require guest EROFS volumes"
+        );
+        ensure!(
+            !destination.contains("..")
+                && destination.strip_prefix('/').is_some_and(|relative| {
+                    relative
+                        .split('/')
+                        .all(|part| !part.is_empty() && part != ".")
+                }),
+            "invalid watchable mount destination {name}:{destination}"
+        );
+        let mut matching = mounts
+            .iter()
+            .filter(|m| m.destination() == Path::new(&destination));
+        let mount = matching
+            .next()
+            .with_context(|| format!("unknown mount {name}:{destination}"))?;
+        ensure!(
+            mount.destination().as_os_str() == destination.as_str()
+                && matching.next().is_none()
+                && selected.insert(mount.destination().as_path()),
+            "ambiguous watchable mount {name}:{destination}"
+        );
+        erofs_volume::validate_watchable_configmap(mount)
+            .with_context(|| format!("invalid watchable mount {name}:{destination}"))?;
+    }
+    Ok(selected)
 }
 
 /// Indicates whether a mount needs to be a local volume, i.e. created
@@ -344,6 +454,41 @@ fn is_skip_volume(_m: &oci::Mount) -> bool {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn selects_only_the_named_containers_whole_configmap_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("volumes/kubernetes.io~configmap/settings");
+        let subpath = dir.path().join("volume-subpaths/settings/app/0");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&subpath).unwrap();
+        let mut mount = oci::MountBuilder::default()
+            .destination("/config")
+            .typ("bind")
+            .source(config)
+            .build()
+            .unwrap();
+        let mut spec = oci::Spec::default();
+        let mut annotations = spec.annotations().clone().unwrap_or_default();
+        annotations.insert(
+            kata_types::annotations::cri_containerd::CONTAINER_NAME_LABEL_KEY.into(),
+            "app".into(),
+        );
+        annotations.insert(
+            KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS.into(),
+            r#"{"app":["/config"],"sidecar":["/ignored"]}"#.into(),
+        );
+        spec.set_annotations(Some(annotations));
+        let mounts = [mount.clone()];
+        assert_eq!(
+            watchable_mounts(&spec, &mounts, true).unwrap(),
+            BTreeSet::from([Path::new("/config")])
+        );
+        assert!(watchable_mounts(&spec, &mounts, false).is_err());
+        assert!(watchable_mounts(&spec, &[mount.clone(), mount.clone()], true).is_err());
+        mount.set_source(Some(subpath));
+        assert!(watchable_mounts(&spec, &[mount], true).is_err());
+    }
 
     #[tokio::test]
     async fn failed_ephemeral_disk_removal_is_reported() {

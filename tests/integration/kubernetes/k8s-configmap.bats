@@ -32,6 +32,9 @@ setup() {
 	pod_yaml_file="${pod_config_dir}/pod-configmap.yaml"
 	pod_volume_yaml_file="${pod_config_dir}/pod-configmap-volume.yaml"
 
+	if is_watchable_volume_image_runtime_class && auto_generate_policy_enabled; then
+		yq -i '.metadata.annotations["io.katacontainers.watchable-configmap-mounts"] = "{\"test-container\":[\"/etc/config\"]}"' "${pod_volume_yaml_file}"
+	fi
 	auto_generate_policy "${policy_settings_dir}" "${pod_yaml_file}" "${configmap_yaml_file}"
 	auto_generate_policy "${policy_settings_dir}" "${pod_volume_yaml_file}" "${configmap_yaml_file}"
 }
@@ -55,7 +58,9 @@ setup() {
 }
 
 @test "ConfigMap propagation to volume-mounted pod" {
-	is_watchable_volume_image_runtime_class && skip "volumes shipped as EROFS images do not see updates"
+	if is_watchable_volume_image_runtime_class && ! auto_generate_policy_enabled; then
+		skip "EROFS ConfigMap updates require generated agent policy"
+	fi
 	original_value="value-1"
 	updated_value="updated-value-1"
 

@@ -11,7 +11,7 @@
 //!
 //! The images hold no symlinks: kubelet's atomic writer layout gets flattened
 //! into the files its links point at, and any other symlink is rejected.
-//! Updates to the host volume are not propagated to the guest.
+//! Only opted-in whole-directory ConfigMaps receive updates.
 
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
@@ -21,8 +21,9 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use hypervisor::{
     device::{
@@ -40,6 +41,8 @@ use nix::sys::stat::{fstat, fstatat, FileStat, Mode, SFlag};
 use oci_spec::runtime as oci;
 use tokio::process::Command;
 use tokio::sync::RwLock;
+
+mod updates;
 
 use super::share_fs_volume::is_watchable_volume;
 use super::Volume;
@@ -80,8 +83,14 @@ pub fn kata_shared_erofs_volume_path() -> String {
 }
 
 pub(crate) struct ErofsVolume {
-    storage: agent::Storage,
+    initial: AttachedImage,
     mount: oci::Mount,
+    updates: Option<updates::ConfigMapUpdates>,
+}
+
+#[derive(Clone)]
+struct AttachedImage {
+    storage: agent::Storage,
     device_id: String,
     image_path: PathBuf,
 }
@@ -92,33 +101,62 @@ impl ErofsVolume {
         m: &oci::Mount,
         sid: &str,
         cid: &str,
+        watchable: bool,
     ) -> Result<Self> {
         let source = get_mount_path(m.source());
         let src = fs::canonicalize(&source)
             .with_context(|| format!("canonicalize mount source {source}"))?;
 
         let image_path = image_path(sid, cid, m.destination())?;
+        let update_source = if watchable {
+            let destination = m
+                .destination()
+                .to_str()
+                .context("ConfigMap destination is not UTF-8")?;
+            Some((destination, configmap_payload(&src)?))
+        } else {
+            None
+        };
 
         // The image must not outlive a failed build or attach.
-        let volume = match build_image(&src, &image_path)
-            .await
-            .with_context(|| format!("build erofs image for {source}"))
+        let volume = match build_image_for_payload(
+            &src,
+            update_source
+                .as_ref()
+                .map(|(_, payload)| payload.as_os_str()),
+            &image_path,
+        )
+        .await
+        .with_context(|| format!("build erofs image for {source}"))
         {
-            Ok(verity) => Self::attach(d, m, &image_path, &verity).await,
+            Ok(verity) => AttachedImage::attach(d, &image_path, &verity).await,
             Err(e) => Err(e),
         };
         if volume.is_err() {
             remove_image(&image_path);
         }
-        volume
+        let initial = volume?;
+        let mut mount = m.clone();
+        mount.set_source(Some(PathBuf::from(&initial.storage.source)));
+        if watchable {
+            mount
+                .options_mut()
+                .get_or_insert_default()
+                .push(kata_types::mount::KATA_WATCHABLE_CONFIGMAP_MOUNT.to_owned());
+        }
+        let updates = update_source.map(|(destination, payload)| {
+            updates::ConfigMapUpdates::new(src, cid.to_owned(), destination, payload, &initial)
+        });
+        Ok(Self {
+            initial,
+            mount,
+            updates,
+        })
     }
+}
 
-    async fn attach(
-        d: &RwLock<DeviceManager>,
-        m: &oci::Mount,
-        image_path: &Path,
-        verity: &Verity,
-    ) -> Result<Self> {
+impl AttachedImage {
+    async fn attach(d: &RwLock<DeviceManager>, image_path: &Path, verity: &Verity) -> Result<Self> {
         let blkdev_info = get_block_device_info(d).await;
         let block_device_config = BlockConfigModern {
             path_on_host: image_path.display().to_string(),
@@ -177,23 +215,24 @@ impl ErofsVolume {
             ..Default::default()
         };
 
-        let mut mount = m.clone();
-        mount.set_source(Some(PathBuf::from(&source)));
-
         info!(
             sl!(),
-            "erofs volume {:?} uses device {} via {}; updates to the volume will not reach the guest",
-            m.destination(),
+            "erofs volume uses device {} via {}",
             source,
             image_path.display()
         );
 
         Ok(Self {
             storage,
-            mount,
             device_id,
             image_path: image_path.to_path_buf(),
         })
+    }
+
+    async fn detach(&self, d: &RwLock<DeviceManager>) -> Result<()> {
+        d.write().await.try_remove_device(&self.device_id).await?;
+        remove_image(&self.image_path);
+        Ok(())
     }
 }
 
@@ -223,24 +262,63 @@ impl Volume for ErofsVolume {
     }
 
     fn get_storage(&self) -> Result<Vec<agent::Storage>> {
-        Ok(vec![self.storage.clone()])
+        Ok(vec![self.initial.storage.clone()])
     }
 
     fn get_device_id(&self) -> Result<Option<String>> {
-        Ok(Some(self.device_id.clone()))
+        Ok(Some(self.initial.device_id.clone()))
     }
 
-    async fn cleanup(&self, device_manager: &RwLock<DeviceManager>) -> Result<()> {
-        device_manager
-            .write()
-            .await
-            .try_remove_device(&self.device_id)
-            .await?;
+    fn requires_guest_release(&self) -> bool {
+        self.updates.is_some()
+    }
 
-        remove_image(&self.image_path);
+    async fn start_updates(&self, d: Arc<RwLock<DeviceManager>>, agent: Arc<dyn agent::Agent>) {
+        if let Some(updates) = &self.updates {
+            updates.start(d, agent).await;
+        }
+    }
 
+    async fn stop_updates(&self) {
+        if let Some(updates) = &self.updates {
+            updates.stop().await;
+        }
+    }
+
+    async fn cleanup_after_vm_exit(&self) -> Result<()> {
+        if let Some(updates) = &self.updates {
+            updates.cleanup_after_vm_exit().await?;
+        }
         Ok(())
     }
+
+    async fn cleanup(&self, d: &RwLock<DeviceManager>) -> Result<()> {
+        match &self.updates {
+            Some(updates) => updates.cleanup(d).await,
+            None => self.initial.detach(d).await,
+        }
+    }
+}
+
+pub(crate) fn validate_watchable_configmap(m: &oci::Mount) -> Result<()> {
+    let source = m
+        .source()
+        .as_deref()
+        .context("missing ConfigMap mount source")?;
+    let resolved = fs::canonicalize(source)
+        .with_context(|| format!("canonicalize mount source {source:?}"))?;
+    ensure!(
+        get_mount_type(m) == "bind"
+            && kata_types::k8s::is_configmap(source)
+            && kata_types::k8s::is_configmap(&resolved)
+            && resolved.is_dir()
+            && !m.options().iter().flatten().any(|option| matches!(
+                option.as_str(),
+                "shared" | "rshared" | "slave" | "rslave" | "unbindable" | "runbindable"
+            )),
+        "requires a whole-directory ConfigMap bind mount with default propagation"
+    );
+    Ok(())
 }
 
 /// Watchable volumes are the kubelet directories of configMaps, secrets,
@@ -281,7 +359,16 @@ fn image_path(sid: &str, cid: &str, destination: &Path) -> Result<PathBuf> {
         )))
 }
 
+#[cfg(test)]
 async fn build_image(src: &Path, image_path: &Path) -> Result<Verity> {
+    build_image_for_payload(src, None, image_path).await
+}
+
+async fn build_image_for_payload(
+    src: &Path,
+    payload: Option<&OsStr>,
+    image_path: &Path,
+) -> Result<Verity> {
     let dir = image_path
         .parent()
         .ok_or_else(|| anyhow!("image path {} has no parent", image_path.display()))?;
@@ -291,7 +378,11 @@ async fn build_image(src: &Path, image_path: &Path) -> Result<Verity> {
     // A private copy, so that the image does not see changes made while it
     // gets built, and with kubelet's symlinks resolved.
     let staging = tempfile::tempdir_in(dir).context("create erofs staging directory")?;
-    stage_directory(src, staging.path())?;
+    if let Some(payload) = payload {
+        stage_configmap_payload(src, payload, staging.path())?;
+    } else {
+        stage_directory(src, staging.path())?;
+    }
 
     let result = run_mkfs(staging.path(), image_path).await;
     drop(staging);
@@ -455,6 +546,28 @@ const DIR_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
+fn configmap_payload(src: &Path) -> Result<OsString> {
+    let dir = Dir::open(src, DIR_FLAGS, Mode::empty())
+        .with_context(|| format!("open ConfigMap directory {src:?}"))?;
+    atomic_writer_payload(&dir, src)?.context("ConfigMap is missing an atomic writer payload")
+}
+
+fn stage_configmap_payload(src: &Path, payload: &OsStr, root: &Path) -> Result<()> {
+    let source = Dir::open(src, DIR_FLAGS, Mode::empty())?;
+    let path = src.join(payload);
+    let mut dir = open_dir_at(&source, payload, &path)?;
+    for name in entry_names(&mut dir)? {
+        copy_entry(&dir, &name, &path.join(&name), &root.join(&name))?;
+    }
+    // An old payload can disappear as kubelet switches revisions. Refuse a
+    // snapshot if the selected payload changed while it was being copied.
+    ensure!(
+        atomic_writer_payload(&source, src)?.as_deref() == Some(payload),
+        "ConfigMap changed while staging {src:?}"
+    );
+    set_metadata(root, &fstat(&source)?)
+}
+
 /// The payload directory `..data` points at, provided it is a sibling named
 /// the way kubelet names it, `..` followed by a timestamp.
 fn atomic_writer_payload(dir: &Dir, src: &Path) -> Result<Option<OsString>> {
@@ -606,6 +719,35 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::process::Command as StdCommand;
     use tempfile::TempDir;
+
+    #[test]
+    fn stages_the_selected_configmap_payload_and_rejects_a_racing_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("configmap");
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(src.join("..first")).unwrap();
+        fs::create_dir_all(src.join("..second/nested")).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(src.join("..first/removed"), "old").unwrap();
+        fs::write(src.join("..second/nested/added"), "new").unwrap();
+        symlink("..first", src.join("..data")).unwrap();
+        let old = configmap_payload(&src).unwrap();
+        fs::remove_file(src.join("..data")).unwrap();
+        symlink("..second", src.join("..data")).unwrap();
+        assert!(stage_configmap_payload(&src, &old, &staged).is_err());
+        fs::remove_file(staged.join("removed")).unwrap();
+
+        // Kubelet updates visible links separately; use the selected payload
+        // rather than accidentally including a key from the old view.
+        symlink("..data/removed", src.join("removed")).unwrap();
+        let new = configmap_payload(&src).unwrap();
+        stage_configmap_payload(&src, &new, &staged).unwrap();
+        assert_eq!(
+            fs::read_to_string(staged.join("nested/added")).unwrap(),
+            "new"
+        );
+        assert!(!staged.join("removed").exists());
+    }
 
     fn erofs_utils_available() -> bool {
         tool_available(MKFS_EROFS, "--help") && tool_available(VERITYSETUP, "--version")

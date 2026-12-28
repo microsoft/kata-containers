@@ -353,6 +353,16 @@ impl Container {
             .create_container(r)
             .await
             .context("agent create container")?;
+        if inner
+            .volumes
+            .iter()
+            .any(|volume| volume.requires_guest_release())
+        {
+            let d = self.resource_manager.get_device_manager().await;
+            for volume in &inner.volumes {
+                volume.start_updates(d.clone(), self.agent.clone()).await;
+            }
+        }
         self.resource_manager.dump().await;
         Ok(())
     }
