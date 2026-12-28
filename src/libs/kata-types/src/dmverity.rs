@@ -239,17 +239,35 @@ pub async fn create_dmverity_device(
     verity_info: &DmVerityInfo,
     source_device_path: &Path,
 ) -> Result<String> {
+    let name = build_dmverity_device_name(source_device_path, verity_info);
+    create_dmverity_device_with_name(verity_info, source_device_path, name, false).await
+}
+
+/// Create a generation-specific mapping without removing any existing mapping.
+pub async fn create_named_dmverity_device(
+    verity_info: &DmVerityInfo,
+    source_device_path: &Path,
+    name: &str,
+) -> Result<String> {
+    create_dmverity_device_with_name(verity_info, source_device_path, name.to_owned(), true).await
+}
+
+async fn create_dmverity_device_with_name(
+    verity_info: &DmVerityInfo,
+    source_device_path: &Path,
+    verity_name_string: String,
+    exclusive: bool,
+) -> Result<String> {
     let verity_info = verity_info.clone();
     let source_path = source_device_path.to_path_buf();
 
-    let verity_name_string = build_dmverity_device_name(&source_path, &verity_info);
     let verity_name_for_wait = verity_name_string.clone();
 
     // Offload all blocking ioctl operations to a dedicated thread.
     // Always use no-udev DmOptions inside spawn_blocking to avoid DM_UDEV_WAIT
     // blocking on udevd event processing. When udev is running, we wait for the
     // device node asynchronously after the ioctl completes (via wait_for_dm_dev_node).
-    let dev_path_or_need_udev = tokio::task::spawn_blocking(move || -> Result<DmSetupResult> {
+    let (dev_path_or_need_udev, rollback) = tokio::task::spawn_blocking(move || -> Result<_> {
         let dm = DM::new()?;
         let verity_name = DmName::new(&verity_name_string)?;
         let id = DevId::Name(verity_name);
@@ -257,14 +275,20 @@ pub async fn create_dmverity_device(
         let opts = no_udev_dm_options();
         let ro_opts = dm_opts_readonly();
 
-        // Step 0: Remove stale device if it already exists
-        let remove_opts = dm_opts_deferred_remove();
-        if dm.device_remove(&id, remove_opts).is_ok() {
-            // Stale device removed; continue with creation.
+        if !exclusive {
+            let _ = dm.device_remove(&id, dm_opts_deferred_remove());
         }
 
-        // Step 1: Create device as read-only
         dm.device_create(verity_name, None, ro_opts)?;
+        let rollback = exclusive.then(|| {
+            scopeguard::guard(format!("/dev/mapper/{verity_name_string}"), |path| {
+                let logger = slog_scope::logger();
+                if let Err(err) = destroy_partition_dmverity_device(&path, &logger) {
+                    warn!(logger, "failed to roll back named dm-verity mapping";
+                        "device" => path, "error" => %err);
+                }
+            })
+        });
 
         // Calculate hash start block.
         let hash_start_block: u64 = if verity_info.no_superblock {
@@ -330,7 +354,7 @@ pub async fn create_dmverity_device(
             DmSetupResult::Ready(path)
         };
 
-        Ok(result)
+        Ok((result, rollback))
     })
     .await
     .context("spawn_blocking for dm-verity ioctl panicked")??;
@@ -348,5 +372,8 @@ pub async fn create_dmverity_device(
         }
     };
 
+    if let Some(rollback) = rollback {
+        scopeguard::ScopeGuard::into_inner(rollback);
+    }
     Ok(dev_path)
 }

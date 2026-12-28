@@ -42,7 +42,9 @@ use crate::storage::{
 #[cfg(feature = "devicemapper")]
 use crate::storage::{StorageDeviceGeneric, X_KATA_PREFIX};
 #[cfg(feature = "devicemapper")]
-use kata_types::dmverity::{create_dmverity_device, destroy_partition_dmverity_device};
+use kata_types::dmverity::{
+    create_dmverity_device, create_named_dmverity_device, destroy_partition_dmverity_device,
+};
 use slog::Logger;
 #[cfg(target_arch = "s390x")]
 use std::str::FromStr;
@@ -76,6 +78,7 @@ async fn handle_block_storage(
     storage: &Storage,
     dev_num: &str,
     rollback: &mut Option<MountGuard>,
+    verity_name: Option<&str>,
 ) -> Result<Arc<dyn StorageDevice>> {
     let options = block_storage_driver_options(storage)?;
 
@@ -85,7 +88,7 @@ async fn handle_block_storage(
                 "dm-verity cannot be used with block filesystem creation"
             ));
         }
-        return mount_verified(logger, storage, rollback).await;
+        return mount_verified(logger, storage, rollback, verity_name).await;
     }
 
     let mount = if options.has_ephemeral_encryption {
@@ -123,11 +126,15 @@ async fn mount_verified(
     logger: &Logger,
     storage: &Storage,
     rollback: &mut Option<MountGuard>,
+    verity_name: Option<&str>,
 ) -> Result<Arc<dyn StorageDevice>> {
     let info = parse_dmverity_options(storage).context("parse dm-verity options")?;
-    let verity_device = create_dmverity_device(&info, Path::new(&storage.source))
-        .await
-        .context("create dm-verity device")?;
+    let source = Path::new(&storage.source);
+    let verity_device = match verity_name {
+        Some(name) => create_named_dmverity_device(&info, source, name).await,
+        None => create_dmverity_device(&info, source).await,
+    }
+    .context("create dm-verity device")?;
 
     // Mount the verified device rather than the bare one, and keep the
     // X-kata options away from mount(2), which knows nothing about them.
@@ -152,7 +159,7 @@ async fn mount_verified(
     };
     mount.verity_device = Some(verity_device.clone());
 
-    if is_guest_volume(&storage.mount_point) {
+    if verity_name.is_some() || is_guest_volume(&storage.mount_point) {
         check_guest_volume_tree(Path::new(&storage.mount_point))?;
     }
 
@@ -171,6 +178,7 @@ async fn mount_verified(
     _logger: &Logger,
     storage: &Storage,
     _rollback: &mut Option<MountGuard>,
+    _verity_name: Option<&str>,
 ) -> Result<Arc<dyn StorageDevice>> {
     Err(anyhow!(
         "storage {} asks for dm-verity, but this agent was built without devicemapper support",
@@ -283,7 +291,7 @@ mod tests {
         let mut storage = storage_with_driver_options(&[KATA_BLOCK_VOLUME_CREATE_FS]);
         storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
         let mut rollback = None;
-        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback, None).await;
         assert!(
             matches!(result, Err(e) if e.to_string().contains("cannot be used with block filesystem creation"))
         );
@@ -297,7 +305,7 @@ mod tests {
         let mut storage = storage_with_driver_options(&[]);
         storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
         let mut rollback = None;
-        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback, None).await;
         assert!(matches!(result, Err(e) if e.to_string().contains("without devicemapper support")));
         assert!(rollback.is_none());
     }
@@ -309,7 +317,7 @@ mod tests {
         let mut storage = storage_with_driver_options(&[]);
         storage.options = vec!["X-kata.dmverity-enabled=true".to_string()];
         let mut rollback = None;
-        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback).await;
+        let result = handle_block_storage(&logger, &storage, "0:0", &mut rollback, None).await;
         assert!(matches!(result, Err(e) if e.to_string().contains("parse dm-verity options")));
         assert!(rollback.is_none());
     }
@@ -387,7 +395,7 @@ mod tests {
             ])
         };
 
-        let error = handle_block_storage(&logger, &storage, "1:3", &mut None)
+        let error = handle_block_storage(&logger, &storage, "1:3", &mut None, None)
             .await
             .err()
             .expect("secure mounting without a CDH client should fail");
@@ -442,7 +450,7 @@ mod tests {
             };
 
             let mut rollback = None;
-            let result = handle_block_storage(&logger, &storage, "1:3", &mut rollback).await;
+            let result = handle_block_storage(&logger, &storage, "1:3", &mut rollback, None).await;
             if fail_ownership {
                 let error = result
                     .err()
@@ -549,7 +557,7 @@ impl StorageHandler for VirtioBlkMmioHandler {
                 .context("failed to get mmio device name")?;
         }
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount, ctx.verity_name).await
     }
 }
 
@@ -587,7 +595,7 @@ impl StorageHandler for VirtioBlkPciHandler {
             get_device_number(&storage.source, None)?
         };
 
-        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount, ctx.verity_name).await
     }
 }
 
@@ -614,7 +622,7 @@ impl StorageHandler for VirtioBlkCcwHandler {
         let dev_path = get_virtio_blk_ccw_device_name(ctx.sandbox, &ccw_device).await?;
         storage.source = dev_path;
         let dev_num = get_device_number(&storage.source, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount, ctx.verity_name).await
     }
 
     #[cfg(not(target_arch = "s390x"))]
@@ -649,7 +657,7 @@ impl StorageHandler for ScsiHandler {
         storage.source = dev_path.clone();
 
         let dev_num = get_device_number(&dev_path, None)?;
-        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount).await
+        handle_block_storage(ctx.logger, &storage, &dev_num, ctx.mount, ctx.verity_name).await
     }
 }
 

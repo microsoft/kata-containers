@@ -65,6 +65,7 @@ pub struct StorageContext<'a> {
     logger: &'a Logger,
     sandbox: &'a Arc<Mutex<Sandbox>>,
     mount: &'a mut Option<MountGuard>,
+    verity_name: Option<&'a str>,
 }
 
 struct PendingStorage {
@@ -428,6 +429,7 @@ pub async fn add_storages(
                 logger: &logger,
                 sandbox,
                 mount: &mut registration.mount,
+                verity_name: None,
             };
             handler.create_device(storage.clone(), &mut ctx).await
         } else {
@@ -464,6 +466,56 @@ pub async fn add_storages(
     Ok(mount_list)
 }
 
+/// Validate the image on a private staging mount before moving it into the
+/// shared publication tree. Keep rollback armed until publication succeeds.
+/// An error is not a release acknowledgement: rollback may defer removal.
+#[cfg(feature = "devicemapper")]
+#[allow(dead_code)] // Called by the publication lifecycle, pending agent wiring.
+pub(crate) async fn publish_verified_storage<T>(
+    logger: &Logger,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    storage: Storage,
+    verity_name: &str,
+    destination: &str,
+    publish: impl FnOnce(String) -> Result<T>,
+) -> Result<T> {
+    let handler = STORAGE_HANDLERS
+        .handler(&storage.driver)
+        .ok_or_else(|| anyhow!("no storage handler for {}", storage.driver))?;
+    let mut mount = None;
+    let mut ctx = StorageContext {
+        cid: &None,
+        is_pod_sandbox: false,
+        logger,
+        sandbox,
+        mount: &mut mount,
+        verity_name: Some(verity_name),
+    };
+    handler.create_device(storage, &mut ctx).await?;
+    let mut mount = mount.ok_or_else(|| anyhow!("generation did not acquire a mount"))?;
+    let verity_device = mount
+        .verity_device
+        .clone()
+        .ok_or_else(|| anyhow!("generation did not acquire a dm-verity mapping"))?;
+    let staging = mount
+        .path
+        .as_deref()
+        .ok_or_else(|| anyhow!("generation mount was not staged"))?;
+    nix::mount::mount(
+        Some(staging),
+        destination,
+        None::<&str>,
+        MsFlags::MS_MOVE,
+        None::<&str>,
+    )
+    .context("move verified generation into publication tree")?;
+    mount.path = Some(destination.to_owned());
+    mount.propagated = true;
+    let result = publish(verity_device)?;
+    scopeguard::ScopeGuard::into_inner(mount);
+    Ok(result)
+}
+
 pub(crate) fn new_device(path: String) -> Result<Arc<dyn StorageDevice>> {
     let device = StorageDeviceGeneric::new(path);
     Ok(Arc::new(device))
@@ -483,6 +535,7 @@ struct MountRollback {
     flags: MsFlags,
     #[cfg(feature = "devicemapper")]
     verity_device: Option<String>,
+    propagated: bool,
 }
 
 /// Options consumed by the agent rather than by mount(2).
@@ -491,7 +544,10 @@ pub(crate) const X_KATA_PREFIX: &str = "X-kata.";
 impl MountRollback {
     fn rollback(self) {
         if let Some(path) = self.path {
-            let result = if self.flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
+            let result = if self.propagated {
+                nix::mount::umount2(path.as_str(), nix::mount::MntFlags::MNT_DETACH)
+                    .context("failed to detach published generation")
+            } else if self.flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
                 // Isolate replicated submounts from their source peers before
                 // detaching the whole tree, including busy child mounts.
                 nix::mount::mount(
@@ -533,6 +589,7 @@ fn mount_rollback_guard(logger: &Logger, path: Option<String>, flags: MsFlags) -
             flags,
             #[cfg(feature = "devicemapper")]
             verity_device: None,
+            propagated: false,
         },
         MountRollback::rollback,
     )
