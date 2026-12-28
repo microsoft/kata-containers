@@ -12,25 +12,47 @@
 //! the image gets mounted, and rejects images holding anything other than
 //! directories and regular files.
 
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::{fs, sync::Arc};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use kata_types::device::{
     DRIVER_BLK_CCW_TYPE, DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE,
 };
 use kata_types::mount::KATA_WATCHABLE_CONFIGMAP_MOUNT;
 use oci_spec::runtime::Spec;
 use protocols::agent::Storage;
+use tokio::sync::Mutex;
 
 use crate::guest_files::random_mount_source;
 use crate::network::KATA_GUEST_SANDBOX_DIR;
+use crate::sandbox::Sandbox;
 use crate::storage::{multi_layer_erofs::is_dmverity_enabled, X_KATA_PREFIX};
 
 // Internal until the create and update paths can authorize the workload opt-in.
 #[cfg(any(feature = "devicemapper", test))]
 #[allow(dead_code)]
 mod publication;
+
+#[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+use publication::lifecycle::register_watchable_volumes;
+#[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+pub(crate) use publication::lifecycle::{
+    cleanup_watchable_volumes, PendingWatchableVolumes, WatchableVolumeSet,
+};
+
+#[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]
+pub(crate) struct PendingWatchableVolumes;
+
+#[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]
+impl PendingWatchableVolumes {
+    pub(crate) fn commit(self) {}
+
+    pub(crate) fn has_mount(&self, _destination: &Path) -> bool {
+        false
+    }
+}
 
 const GUEST_VOLUMES_DIR: &str = "volumes";
 
@@ -59,10 +81,131 @@ pub fn is_guest_volume(mount_point: &str) -> bool {
     Path::new(mount_point).starts_with(guest_volumes_dir())
 }
 
-/// Picks a guest mount point for each block storage that the host sent
-/// without one, and points the container mounts that use the storage there.
-pub fn setup_guest_volumes(storages: &mut [Storage], spec: &mut Spec) -> Result<()> {
-    do_setup_guest_volumes(&guest_volumes_dir(), storages, spec)
+/// Prepare the guest bind sources after CreateContainer policy has been checked.
+pub(crate) async fn setup_guest_volumes(
+    storages: Vec<Storage>,
+    spec: &mut Spec,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &str,
+) -> Result<(Vec<Storage>, Option<PendingWatchableVolumes>)> {
+    setup_guest_volumes_in(&guest_volumes_dir(), storages, spec, sandbox, cid).await
+}
+
+async fn setup_guest_volumes_in(
+    volumes_dir: &Path,
+    mut storages: Vec<Storage>,
+    spec: &mut Spec,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &str,
+) -> Result<(Vec<Storage>, Option<PendingWatchableVolumes>)> {
+    let bindings = watchable_bindings(spec, &storages)?;
+    if bindings.is_empty() {
+        do_setup_guest_volumes(volumes_dir, &mut storages, spec)?;
+        return Ok((storages, None));
+    }
+
+    #[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]
+    {
+        let _ = (sandbox, cid);
+        bail!("watchable ConfigMap mounts require devicemapper and agent policy");
+    }
+
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+    {
+        // The indices come from the original OCI mount list. Drain in storage
+        // order so removal cannot invalidate a later binding.
+        let mut watchable = Vec::new();
+        let mut others = Vec::new();
+        for (index, storage) in storages.into_iter().enumerate() {
+            if let Some(&mount) = bindings.get(&index) {
+                watchable.push((mount, storage));
+            } else {
+                others.push(storage);
+            }
+        }
+        do_setup_guest_volumes(volumes_dir, &mut others, spec)?;
+        let pending =
+            register_watchable_volumes(volumes_dir, sandbox, cid, spec, watchable).await?;
+        Ok((others, Some(pending)))
+    }
+}
+
+/// Match a marked destination to one private verified storage. The local
+/// checks run even with a custom policy; the marker is not sent to rustjail.
+fn watchable_bindings(spec: &Spec, storages: &[Storage]) -> Result<BTreeMap<usize, usize>> {
+    let mut bindings = BTreeMap::new();
+    let mounts = spec.mounts().as_deref().unwrap_or(&[]);
+    for (mount_index, mount) in mounts.iter().enumerate() {
+        let marker_count = mount
+            .options()
+            .iter()
+            .flatten()
+            .filter(|option| *option == KATA_WATCHABLE_CONFIGMAP_MOUNT)
+            .count();
+        if marker_count == 0 {
+            continue;
+        }
+        let destination = mount.destination();
+        ensure!(
+            marker_count == 1
+                && mount.typ().as_deref() == Some("bind")
+                && destination.is_absolute()
+                && destination != Path::new("/")
+                && !destination
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .windows(2)
+                    .any(|w| w == b"..")
+                && mounts
+                    .iter()
+                    .filter(|m| m.destination() == destination)
+                    .count()
+                    == 1,
+            "invalid watchable mount {destination:?}"
+        );
+        ensure!(
+            spec.linux()
+                .as_ref()
+                .and_then(|linux| linux.rootfs_propagation().as_deref())
+                .is_none_or(str::is_empty),
+            "watchable mounts require default rootfs propagation"
+        );
+        let source = mount
+            .source()
+            .as_deref()
+            .context("watchable mount has no source")?;
+        let mut storage_matches = storages
+            .iter()
+            .enumerate()
+            .filter(|(_, storage)| Path::new(&storage.source) == source);
+        let (storage_index, storage) = storage_matches
+            .next()
+            .context("watchable mount has no storage")?;
+        ensure!(
+            storage_matches.next().is_none()
+                && mounts
+                    .iter()
+                    .filter(|m| m.source().as_deref() == Some(source))
+                    .count()
+                    == 1,
+            "watchable mount {destination:?} must have exclusive use of its storage"
+        );
+        check_watchable_volume_storage(storage)?;
+        bindings.insert(storage_index, mount_index);
+    }
+    Ok(bindings)
+}
+
+fn check_watchable_volume_storage(storage: &Storage) -> Result<()> {
+    check_guest_volume_storage(storage)?;
+    ensure!(
+        storage.mount_point.is_empty()
+            && storage.driver_options.is_empty()
+            && storage.fs_group.is_none()
+            && !storage.shared,
+        "unexpected watchable volume storage settings"
+    );
+    Ok(())
 }
 
 fn do_setup_guest_volumes(
@@ -70,20 +213,6 @@ fn do_setup_guest_volumes(
     storages: &mut [Storage],
     spec: &mut Spec,
 ) -> Result<()> {
-    for mount in spec.mounts().iter().flatten() {
-        if mount
-            .options()
-            .iter()
-            .flatten()
-            .any(|option| option == KATA_WATCHABLE_CONFIGMAP_MOUNT)
-        {
-            bail!(
-                "watchable ConfigMap updates are not supported for {:?}",
-                mount.destination()
-            );
-        }
-    }
-
     for storage in storages {
         if !storage.mount_point.is_empty() {
             if Path::new(&storage.mount_point).starts_with(volumes_dir) {
@@ -384,15 +513,40 @@ mod tests {
     }
 
     #[test]
-    fn marked_configmap_cannot_silently_become_immutable() {
+    fn marked_configmap_requires_a_dedicated_verified_storage() {
+        let mut mount = mount("/config", "02/00");
+        mount.set_options(Some(vec![KATA_WATCHABLE_CONFIGMAP_MOUNT.into()]));
+        let storages = [storage(DRIVER_BLK_PCI_TYPE, "02/00")];
+        let spec = spec_with(vec![mount.clone()]);
+        assert_eq!(
+            watchable_bindings(&spec, &storages).unwrap().get(&0),
+            Some(&0)
+        );
+        assert!(watchable_bindings(&spec, &[]).is_err());
+        assert!(watchable_bindings(&spec, &[storages[0].clone(), storages[0].clone()]).is_err());
+
+        let mut alias = mount.clone();
+        alias.set_destination("/alias".into());
+        alias.set_options(None);
+        assert!(watchable_bindings(&spec_with(vec![mount, alias]), &storages).is_err());
+    }
+
+    #[cfg(not(all(feature = "devicemapper", feature = "agent-policy")))]
+    #[tokio::test]
+    async fn marked_configmap_requires_devices_and_policy_support() {
         let dir = tempdir().unwrap();
         let mut mount = mount("/config", "02/00");
         mount.set_options(Some(vec![KATA_WATCHABLE_CONFIGMAP_MOUNT.into()]));
         let mut spec = spec_with(vec![mount]);
-        let mut storages = [storage(DRIVER_BLK_PCI_TYPE, "02/00")];
-        let err = do_setup_guest_volumes(dir.path(), &mut storages, &mut spec).unwrap_err();
-        assert!(err.to_string().contains("watchable ConfigMap updates"));
-        assert!(storages[0].mount_point.is_empty());
+        let storages = vec![storage(DRIVER_BLK_PCI_TYPE, "02/00")];
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+        assert!(
+            setup_guest_volumes_in(dir.path(), storages, &mut spec, &sandbox, "test")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

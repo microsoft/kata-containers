@@ -14,11 +14,11 @@ use oci_spec::runtime::Mount;
 use protocols::agent::Storage;
 use slog::Logger;
 use tokio::sync::Mutex;
+#[cfg(feature = "agent-policy")]
+use {std::collections::BTreeMap, tokio::sync::OwnedMutexGuard};
 
 use super::{Generation, Publication, GENERATIONS};
-use crate::guest_volumes::{
-    check_guest_volume_storage, guest_volumes_dir, random_mount_source, MOUNT_OPTIONS,
-};
+use crate::guest_volumes::{check_watchable_volume_storage, random_mount_source, MOUNT_OPTIONS};
 use crate::sandbox::Sandbox;
 use crate::storage::{publish_verified_storage, X_KATA_PREFIX};
 
@@ -29,7 +29,8 @@ const BIND_OPTIONS: &[&str] = &["rbind", "rslave"];
 /// The agent owns the writable tmpfs; the workload sees a read-only recursive
 /// slave bind. The caller keeps this object until cleanup confirms release and
 /// serializes all operations with container removal.
-pub(in crate::guest_volumes) struct WatchableVolume {
+#[derive(Debug)]
+pub(crate) struct WatchableVolume {
     root: PathBuf,
     publication: Publication,
     retired_cleanup: GenerationCleanup,
@@ -39,15 +40,115 @@ pub(in crate::guest_volumes) struct WatchableVolume {
     staging_mounted: bool,
 }
 
-impl WatchableVolume {
-    pub(super) async fn new(
-        storage: Storage,
-        sandbox: &Arc<Mutex<Sandbox>>,
-        logger: &Logger,
-    ) -> Result<Self> {
-        Self::new_in(&guest_volumes_dir(), storage, sandbox, logger).await
+#[cfg(feature = "agent-policy")]
+pub(crate) type WatchableVolumeSet = Arc<Mutex<BTreeMap<PathBuf, WatchableVolume>>>;
+
+#[cfg(feature = "agent-policy")]
+pub(crate) struct PendingWatchableVolumes {
+    volumes: OwnedMutexGuard<BTreeMap<PathBuf, WatchableVolume>>,
+    logger: Logger,
+    committed: bool,
+}
+
+#[cfg(feature = "agent-policy")]
+impl PendingWatchableVolumes {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
     }
 
+    pub(crate) fn has_mount(&self, destination: &Path) -> bool {
+        self.volumes.contains_key(destination)
+    }
+}
+
+#[cfg(feature = "agent-policy")]
+impl Drop for PendingWatchableVolumes {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Err(err) = cleanup_watchable_volumes(&mut self.volumes, &self.logger) {
+                warn!(self.logger, "watchable volumes remain registered for removal";
+                    "error" => %err);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "agent-policy")]
+pub(in crate::guest_volumes) async fn register_watchable_volumes(
+    volumes_dir: &Path,
+    sandbox: &Arc<Mutex<Sandbox>>,
+    cid: &str,
+    spec: &mut oci_spec::runtime::Spec,
+    watchable: Vec<(usize, Storage)>,
+) -> Result<PendingWatchableVolumes> {
+    let (volumes, logger) = {
+        let mut s = sandbox.lock().await;
+        ensure!(
+            s.running,
+            "cannot mount a watchable volume in a stopped sandbox"
+        );
+        ensure!(
+            !s.containers.contains_key(cid),
+            "container {cid} already exists"
+        );
+        // Failed creates that completed rollback may have left an empty reservation.
+        s.watchable_volumes
+            .retain(|_, volumes| !volumes.try_lock().is_ok_and(|volumes| volumes.is_empty()));
+        let volumes = s.watchable_volumes.entry(cid.to_owned()).or_default();
+        let volumes = volumes
+            .clone()
+            .try_lock_owned()
+            .context("watchable volumes are busy")?;
+        ensure!(
+            volumes.is_empty(),
+            "container {cid} still owns watchable volumes"
+        );
+        (volumes, s.logger.clone())
+    };
+    let mut pending = PendingWatchableVolumes {
+        volumes,
+        logger: logger.clone(),
+        committed: false,
+    };
+    let mounts = spec
+        .mounts_mut()
+        .as_mut()
+        .context("missing watchable mounts")?;
+    for (index, storage) in watchable {
+        let mount = mounts.get_mut(index).context("missing watchable mount")?;
+        let volume = WatchableVolume::new_in(volumes_dir, storage, sandbox, &logger)
+            .await
+            .with_context(|| format!("mount watchable volume at {:?}", mount.destination()))?;
+        volume.set_bind_source(mount);
+        pending.volumes.insert(mount.destination().clone(), volume);
+    }
+    Ok(pending)
+}
+
+#[cfg(feature = "agent-policy")]
+pub(crate) fn cleanup_watchable_volumes(
+    volumes: &mut BTreeMap<PathBuf, WatchableVolume>,
+    logger: &Logger,
+) -> Result<()> {
+    let mut failure = None;
+    volumes.retain(|destination, volume| match volume.cleanup(logger) {
+        Ok(true) => false,
+        result => {
+            let err = match result {
+                Err(err) => err.context(format!("cleanup watchable mount {destination:?}")),
+                _ => anyhow::anyhow!("watchable mount {destination:?} still has a device in use"),
+            };
+            warn!(logger, "failed to release watchable volume"; "error" => %err);
+            if failure.is_none() {
+                failure = Some(err);
+            }
+            true
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+impl WatchableVolume {
     async fn new_in(
         volumes_dir: &Path,
         storage: Storage,
@@ -163,14 +264,7 @@ async fn stage<T>(
     logger: &Logger,
     publish: impl FnOnce(Generation) -> Result<T>,
 ) -> Result<T> {
-    check_guest_volume_storage(&storage)?;
-    ensure!(
-        storage.mount_point.is_empty()
-            && storage.driver_options.is_empty()
-            && storage.fs_group.is_none()
-            && !storage.shared,
-        "unexpected watchable volume storage settings"
-    );
+    check_watchable_volume_storage(&storage)?;
     storage
         .options
         .retain(|option| option.starts_with(X_KATA_PREFIX));
@@ -212,7 +306,7 @@ async fn stage<T>(
     Ok(result)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct GenerationCleanup {
     detached: bool,
     removal_requested: bool,
@@ -359,6 +453,118 @@ mod tests {
             ..Default::default()
         };
         (storage, loop_device)
+    }
+
+    #[cfg(feature = "agent-policy")]
+    #[tokio::test]
+    #[ignore = "requires an isolated mount namespace, loop devices, mkfs.erofs and veritysetup"]
+    async fn registers_marked_mounts_and_retries_cleanup() {
+        use kata_types::mount::KATA_WATCHABLE_CONFIGMAP_MOUNT;
+        use oci_spec::runtime::{Mount, Spec};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (valid, _valid_loop) = image(&dir.path().join("valid"), "content", false);
+        let (invalid, _invalid_loop) = image(&dir.path().join("invalid"), "invalid", true);
+        let volumes_dir = dir.path().join("volumes");
+        let logger = Logger::root(slog::Discard, o!());
+        let mut sandbox_state = Sandbox::new(&logger).unwrap();
+        sandbox_state.running = true;
+        let sandbox = Arc::new(Mutex::new(sandbox_state));
+
+        let mut mount = Mount::default();
+        mount.set_destination("/config".into());
+        mount.set_typ(Some("bind".into()));
+        mount.set_source(Some((&valid.source).into()));
+        mount.set_options(Some(vec![KATA_WATCHABLE_CONFIGMAP_MOUNT.into()]));
+        let mut second = mount.clone();
+        second.set_destination("/invalid".into());
+        second.set_source(Some((&invalid.source).into()));
+        let mut spec = Spec::default();
+        spec.set_mounts(Some(vec![mount.clone(), second]));
+
+        let result = crate::guest_volumes::setup_guest_volumes_in(
+            &volumes_dir,
+            vec![valid.clone(), invalid],
+            &mut spec,
+            &sandbox,
+            "test",
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&volumes_dir).unwrap().count(), 0);
+        sandbox
+            .lock()
+            .await
+            .check_no_watchable_volumes("test")
+            .unwrap();
+
+        spec.set_mounts(Some(vec![mount]));
+        let (storages, pending) = crate::guest_volumes::setup_guest_volumes_in(
+            &volumes_dir,
+            vec![valid],
+            &mut spec,
+            &sandbox,
+            "test",
+        )
+        .await
+        .unwrap();
+        let pending = pending.unwrap();
+        assert!(storages.is_empty());
+        assert!(sandbox
+            .lock()
+            .await
+            .check_watchable_volumes_idle("test")
+            .is_err());
+        assert!(pending.has_mount(Path::new("/config")));
+        let mount = &spec.mounts().as_ref().unwrap()[0];
+        assert_eq!(
+            mount.options().as_deref().unwrap(),
+            ["rbind", "rslave", "ro", "nosuid", "nodev", "noexec"]
+        );
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("dev")).unwrap();
+        let mut root = oci_spec::runtime::Root::default();
+        root.set_path(rootfs.clone());
+        spec.set_root(Some(root));
+        spec.set_linux(Some(oci_spec::runtime::Linux::default()));
+        let mut opened = std::thread::spawn(move || {
+            use nix::sched::{unshare, CloneFlags};
+            unshare(CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_FS).unwrap();
+            rustjail::mount::init_rootfs(
+                -1,
+                &spec,
+                &Default::default(),
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+            assert!(fs::write(rootfs.join("config/unwanted"), "").is_err());
+            fs::File::open(rootfs.join("config/key")).unwrap()
+        })
+        .join()
+        .unwrap();
+        pending.commit();
+
+        assert!(sandbox
+            .lock()
+            .await
+            .remove_watchable_volumes("test")
+            .is_err());
+        let mut content = String::new();
+        opened.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "content");
+        drop(opened);
+        for _ in 0..100 {
+            let mut sandbox = sandbox.lock().await;
+            if sandbox.remove_watchable_volumes("test").is_ok() {
+                assert!(sandbox.watchable_volumes.is_empty());
+                assert_eq!(fs::read_dir(&volumes_dir).unwrap().count(), 0);
+                return;
+            }
+            drop(sandbox);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("watchable volume remained registered after closing the last descriptor");
     }
 
     // Run as root in `unshare --mount --propagation private`. If host udev

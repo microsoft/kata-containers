@@ -43,8 +43,10 @@ The policy opt-in for ConfigMap updates is the pod annotation
 mapping container names to lists of mount destinations, for example
 `'{"app":["/etc/app-config"]}'`. Only whole-directory ConfigMap mounts with
 default propagation are eligible. Other mounts remain immutable by default.
-The annotation currently generates policy for the update marker; it does not
-enable live updates until the runtime and agent are wired to use it.
+Watchable ConfigMap mounts do not support unsealing files.
+The annotation currently generates policy for the update marker. The agent
+can prepare a marked mount, but the runtime does not send the marker or
+publish live updates yet.
 
 Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.
 

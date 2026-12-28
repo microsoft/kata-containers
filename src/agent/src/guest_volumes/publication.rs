@@ -7,7 +7,7 @@
 //! The caller owns policy authorization and serializes against container removal.
 
 #[cfg(feature = "devicemapper")]
-mod lifecycle;
+pub(super) mod lifecycle;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -22,6 +22,7 @@ use crate::guest_files::random_mount_source;
 const DATA: &str = "..data";
 const GENERATIONS: &str = "..generations";
 
+#[derive(Debug)]
 pub(super) struct Publication {
     root: PathBuf,
     active: Generation,
@@ -29,7 +30,7 @@ pub(super) struct Publication {
     links: BTreeSet<OsString>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Generation {
     pub(super) name: OsString,
     pub(super) verity_device: String,

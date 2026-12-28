@@ -129,6 +129,8 @@ pub struct Sandbox {
     pub network: Network,
     pub mounts: Vec<String>,
     pub container_mounts: HashMap<String, Vec<String>>,
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+    pub(crate) watchable_volumes: HashMap<String, crate::guest_volumes::WatchableVolumeSet>,
     /// dm-verity devices per container for cleanup
     pub container_verity_devices: HashMap<String, Vec<String>>,
     pub uevent_map: HashMap<String, Uevent>,
@@ -167,6 +169,8 @@ impl Sandbox {
             containers: HashMap::new(),
             mounts: Vec::new(),
             container_mounts: HashMap::new(),
+            #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+            watchable_volumes: HashMap::new(),
             container_verity_devices: HashMap::new(),
             uevent_map: HashMap::new(),
             uevent_watchers: Vec::new(),
@@ -382,12 +386,47 @@ impl Sandbox {
 
     #[instrument]
     pub async fn destroy(&mut self) -> Result<()> {
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        let retryable = {
+            for cid in self.watchable_volumes.keys() {
+                self.check_watchable_volumes_idle(cid)?;
+            }
+            self.running = false;
+            !self.watchable_volumes.is_empty()
+        };
         let mut result = Ok(());
-        for ctr in self.containers.values_mut() {
+        for cid in self.containers.keys().cloned().collect::<Vec<_>>() {
+            let Some(ctr) = self.containers.get_mut(&cid) else {
+                continue;
+            };
             if let Err(error) = ctr.destroy().await {
                 warn!(self.logger, "failed to destroy container"; "container" => &ctr.id, "error" => %error);
                 if result.is_ok() {
                     result = Err(error);
+                }
+                continue;
+            }
+            // Watchable devices can remain busy after successful container
+            // destruction. Don't run poststop hooks or destroy cgroups again
+            // if the caller retries sandbox teardown.
+            #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+            if retryable {
+                self.containers.remove(&cid);
+            }
+        }
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        if retryable {
+            let removed = self
+                .watchable_volumes
+                .keys()
+                .filter(|cid| !self.containers.contains_key(*cid))
+                .cloned()
+                .collect::<Vec<_>>();
+            for cid in removed {
+                if let Err(err) = self.remove_watchable_volumes(&cid) {
+                    if result.is_ok() {
+                        result = Err(err);
+                    }
                 }
             }
         }
@@ -398,6 +437,36 @@ impl Sandbox {
             self.sandbox_pidns = None;
         }
         result
+    }
+
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+    pub(crate) fn check_watchable_volumes_idle(&self, cid: &str) -> Result<()> {
+        if let Some(volumes) = self.watchable_volumes.get(cid) {
+            let _guard = volumes.try_lock().context("watchable volumes are busy")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+    pub(crate) fn check_no_watchable_volumes(&self, cid: &str) -> Result<()> {
+        if let Some(volumes) = self.watchable_volumes.get(cid) {
+            let volumes = volumes.try_lock().context("watchable volumes are busy")?;
+            anyhow::ensure!(
+                volumes.is_empty(),
+                "container {cid} still owns watchable volumes"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+    pub(crate) fn remove_watchable_volumes(&mut self, cid: &str) -> Result<()> {
+        if let Some(volumes) = self.watchable_volumes.get(cid) {
+            let mut volumes = volumes.try_lock().context("watchable volumes are busy")?;
+            crate::guest_volumes::cleanup_watchable_volumes(&mut volumes, &self.logger)?;
+        }
+        self.watchable_volumes.remove(cid);
+        Ok(())
     }
 
     #[instrument]

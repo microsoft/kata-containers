@@ -209,6 +209,16 @@ pub async fn pull_image(image: &str, bundle_path: PathBuf) -> Result<String> {
 /// runtime ships it as an EROFS image, and it would fail quietly, leaving the
 /// container with the ciphertext.
 pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
+    unseal_volume(src, Some(dst)).await
+}
+
+/// A static unsealed copy would hide subsequent watchable volume updates.
+pub async fn reject_sealed_volume_files(src: &Path) -> Result<()> {
+    unseal_volume(src, None).await?;
+    Ok(())
+}
+
+async fn unseal_volume(src: &Path, dst: Option<&Path>) -> Result<bool> {
     if !src.exists() {
         bail!("sealed secret file {:?} does not exist", src);
     }
@@ -264,6 +274,10 @@ pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
 
         let sealed = match content_starts_with_prefix(&target_path, SEALED_SECRET_PREFIX).await {
             Ok(sealed) => sealed,
+            Err(e) if dst.is_none() => {
+                return Err(e)
+                    .with_context(|| format!("read watchable volume entry {target_path:?}"));
+            }
             Err(e) => {
                 debug!(
                     sl(),
@@ -278,6 +292,8 @@ pub async fn unseal_files_into(src: &Path, dst: &Path) -> Result<bool> {
     if !entries.iter().any(|(_, _, sealed)| *sealed) {
         return Ok(false);
     }
+
+    let dst = dst.context("watchable ConfigMap volumes do not support sealed files")?;
 
     // The unsealed copy replaces the volume, and it only holds the files at
     // the top of the volume.
@@ -564,6 +580,14 @@ mod tests {
         // No directory to clean up, and the caller keeps the original mount.
         assert!(!dst.exists());
         assert_eq!(fs::read_to_string(volume.join("key-a")).unwrap(), "value-a");
+    }
+
+    #[tokio::test]
+    async fn watchable_volume_rejects_sealed_files_before_requesting_unseal() {
+        let tmp = tempdir().unwrap();
+        atomic_writer_volume(tmp.path(), &[("key", b"sealed.value")]);
+        let error = reject_sealed_volume_files(tmp.path()).await.unwrap_err();
+        assert!(error.to_string().contains("do not support sealed files"));
     }
 
     /// The layout of a volume that the runtime shipped as an EROFS image, with

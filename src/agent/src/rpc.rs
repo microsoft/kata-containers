@@ -80,7 +80,7 @@ use crate::device::{
 };
 use crate::features::get_build_features;
 use crate::guest_files::{setup_guest_file_mounts, setup_guest_hostname, setup_guest_hosts};
-use crate::guest_volumes::{is_guest_volume, setup_guest_volumes};
+use crate::guest_volumes::{is_guest_volume, setup_guest_volumes, PendingWatchableVolumes};
 use crate::metrics::{get_metrics, is_collection_in_progress};
 use crate::mount::baremount;
 use crate::namespace::{NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
@@ -344,8 +344,8 @@ impl AgentService {
         // After all those storages have been processed, no matter the order
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
-        let mut storages = req.storages.clone();
-        setup_guest_volumes(&mut storages, &mut oci)?;
+        let (storages, watchable) =
+            setup_guest_volumes(req.storages.clone(), &mut oci, &self.sandbox, &cid).await?;
 
         let m = add_storages(
             sl(),
@@ -360,6 +360,10 @@ impl AgentService {
         if s.containers.contains_key(&cid) {
             return Err(anyhow!("container {cid} already exists"));
         }
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        if watchable.is_none() {
+            s.check_no_watchable_volumes(&cid)?;
+        }
 
         // The unsealed secrets must not outlive a failed create.
         let unsealed_guard = scopeguard::guard(cid.clone(), |cid| remove_unsealed_dirs(&cid));
@@ -367,7 +371,7 @@ impl AgentService {
         s.container_mounts.insert(cid.clone(), m);
 
         // Handle sealed secrets after storage is mounted.
-        if let Err(err) = cdh_handler_sealed_secrets(&cid, &mut oci).await {
+        if let Err(err) = cdh_handler_sealed_secrets(&cid, &mut oci, watchable.as_ref()).await {
             if let Err(cleanup_err) = remove_container_resources(&mut s, &cid).await {
                 error!(
                     sl(),
@@ -454,6 +458,9 @@ impl AgentService {
         s.update_shared_pidns(&ctr)?;
         s.setup_shared_mounts(&ctr, &req.shared_mounts)?;
         s.add_container(ctr);
+        if let Some(watchable) = watchable {
+            watchable.commit();
+        }
         scopeguard::ScopeGuard::into_inner(sandbox_files);
         scopeguard::ScopeGuard::into_inner(unsealed_guard);
         info!(sl(), "created container!");
@@ -495,6 +502,8 @@ impl AgentService {
         kata_sys_util::validate::verify_id(&cid)?;
 
         let mut sandbox = self.sandbox.lock().await;
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        sandbox.check_watchable_volumes_idle(&cid)?;
         sandbox.bind_watcher.remove_container(&cid).await;
         // Creation can fail before registration but after recording guest resources.
         // Repeated removal must also tolerate an already removed container.
@@ -508,6 +517,8 @@ impl AgentService {
             );
         }
         remove_container_resources(&mut sandbox, &cid).await?;
+        #[cfg(all(feature = "devicemapper", feature = "agent-policy"))]
+        sandbox.remove_watchable_volumes(&cid)?;
         Ok(())
     }
 
@@ -2801,7 +2812,11 @@ async fn unseal_envs(envs: &mut [String]) -> Result<()> {
     Ok(())
 }
 
-async fn cdh_handler_sealed_secrets(cid: &str, oci: &mut Spec) -> Result<()> {
+async fn cdh_handler_sealed_secrets(
+    cid: &str,
+    oci: &mut Spec,
+    watchable: Option<&PendingWatchableVolumes>,
+) -> Result<()> {
     if !confidential_data_hub::is_cdh_client_initialized() {
         return Ok(());
     }
@@ -2822,6 +2837,10 @@ async fn cdh_handler_sealed_secrets(cid: &str, oci: &mut Spec) -> Result<()> {
         let Some(source_path) = m.source().as_ref().and_then(|p| p.to_str()) else {
             continue;
         };
+        if watchable.is_some_and(|watchable| watchable.has_mount(m.destination())) {
+            confidential_data_hub::reject_sealed_volume_files(Path::new(source_path)).await?;
+            continue;
+        }
 
         // Check if source_path starts with "/run/kata-containers/shared/containers"
         // For a volume mount path /mydir,
