@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-//! Files that the guest creates for container bind mounts the host sends
-//! without a source.
-//!
 //! Without a shared filesystem, the host used to send these files with
 //! CopyFile, choosing their guest paths and contents. Instead, the host now
 //! leaves the mount source empty and the agent picks the source:
