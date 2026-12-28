@@ -28,6 +28,7 @@ use inner::OpenVmmInner;
 use persist::sandbox_persist::Persist;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -38,22 +39,23 @@ use tokio::sync::{watch, RwLock};
 use tracing::instrument;
 
 use super::HypervisorState;
-use crate::{DeviceType, Hypervisor, MemoryConfig, VcpuThreadIds};
+use crate::{DeviceType, Hypervisor, MemoryConfig, RestoreVmRequest, VcpuThreadIds};
 
 // PCIe topology layout on the single root complex (bus 0). Every Kata device is
 // a virtio (or vhost-user) function behind its own root port at function 0 of a
 // distinct device number, so the guest-visible path is "DD/00". Device 0 (00.0)
 // is intentionally left unused so the layout does not depend on whether the root
-// complex reserves it. Cold-plug devices use fixed device numbers 1..=7; block
-// hotplug ports use device numbers 8..=31 (hp0..hp23).
+// complex reserves it. Cold-plug devices use fixed device numbers 1..=8; block
+// hotplug ports use device numbers 9..=31 (hp0..hp22).
 pub(crate) const OPENVMM_ROOTFS_PCI_DEVICE: u8 = 1;
 pub(crate) const OPENVMM_SHAREFS_PCI_DEVICE: u8 = 2;
 pub(crate) const OPENVMM_VSOCK_PCI_DEVICE: u8 = 3;
 pub(crate) const OPENVMM_NET_PCI_FIRST_DEVICE: u8 = 4;
 pub(crate) const OPENVMM_NET_PCI_MAX_COUNT: u8 = 4;
-pub(crate) const OPENVMM_BLOCK_HOTPLUG_FIRST_DEVICE: u8 = 8;
+pub(crate) const OPENVMM_CONSOLE_PCI_DEVICE: u8 = 8;
+pub(crate) const OPENVMM_BLOCK_HOTPLUG_FIRST_DEVICE: u8 = 9;
 pub(crate) const OPENVMM_BLOCK_HOTPLUG_PORT_PREFIX: &str = "hp";
-pub(crate) const OPENVMM_BLOCK_HOTPLUG_PORT_COUNT: u8 = 24;
+pub(crate) const OPENVMM_BLOCK_HOTPLUG_PORT_COUNT: u8 = 23;
 
 /// The OpenVMM hypervisor struct, wrapping inner state behind a lock.
 pub struct OpenVmm {
@@ -91,6 +93,11 @@ impl OpenVmm {
 
 #[async_trait]
 impl Hypervisor for OpenVmm {
+    // No VMDK support in OpenVMM yet, so we require raw block devices for now.
+    fn requires_raw_block_devices(&self) -> bool {
+        true
+    }
+
     #[instrument]
     async fn prepare_vm(
         &self,
@@ -137,9 +144,15 @@ impl Hypervisor for OpenVmm {
         inner.resume_vm().await
     }
 
-    async fn save_vm(&self) -> Result<()> {
+    async fn save_vm(&self, _snapshot_dir: &Path) -> Result<()> {
         let inner = self.inner.read().await;
         inner.save_vm().await
+    }
+
+    async fn restore_vm(&self, _request: RestoreVmRequest) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "OpenVMM snapshot restore is not supported by runtime-rs"
+        ))
     }
 
     async fn resize_vcpu(&self, old_vcpus: u32, new_vcpus: u32) -> Result<(u32, u32)> {

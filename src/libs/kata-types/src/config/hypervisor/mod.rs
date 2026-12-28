@@ -47,7 +47,7 @@ mod remote;
 pub use self::remote::{RemoteConfig, HYPERVISOR_NAME_REMOTE};
 
 mod openvmm;
-pub use self::openvmm::{OpenVmmConfig, HYPERVISOR_NAME_OPENVMM};
+pub use self::openvmm::{snp_igvm_enabled, OpenVmmConfig, HYPERVISOR_NAME_OPENVMM};
 
 mod rate_limiter;
 pub use self::rate_limiter::{RateLimiterConfig, DEFAULT_RATE_LIMITER_REFILL_TIME};
@@ -495,6 +495,10 @@ pub struct BootInfo {
     #[serde(default)]
     pub kernel: String,
 
+    /// Path to an IGVM file on the host.
+    #[serde(default)]
+    pub igvm: String,
+
     /// Guest kernel commandline.
     #[serde(default)]
     pub kernel_params: String,
@@ -534,6 +538,7 @@ impl BootInfo {
     /// Adjust the configuration information after loading from configuration file.
     pub fn adjust_config(&mut self) -> Result<()> {
         resolve_path!(self.kernel, "guest kernel image file {} is invalid: {}")?;
+        resolve_path!(self.igvm, "guest IGVM file {} is invalid: {}")?;
         resolve_path!(self.image, "guest boot image file {} is invalid: {}")?;
         resolve_path!(self.initrd, "guest initrd image file {} is invalid: {}")?;
         resolve_path!(self.firmware, "firmware image file {} is invalid: {}")?;
@@ -548,6 +553,7 @@ impl BootInfo {
     /// Validate the configuration information.
     pub fn validate(&self) -> Result<()> {
         validate_path!(self.kernel, "guest kernel image file {} is invalid: {}")?;
+        validate_path!(self.igvm, "guest IGVM file {} is invalid: {}")?;
         validate_path!(self.image, "guest boot image file {} is invalid: {}")?;
         validate_path!(self.initrd, "guest initrd image file {} is invalid: {}")?;
         validate_path!(self.firmware, "firmware image file {} is invalid: {}")?;
@@ -1019,6 +1025,23 @@ pub enum HugePageType {
     THP,
 }
 
+/// Controls how Cloud Hypervisor populates guest memory during restore.
+#[derive(Clone, Debug, Deserialize_enum_str, Serialize_enum_str, PartialEq, Eq, Default)]
+pub enum MemoryRestoreMode {
+    /// Copy all guest memory before restore completes.
+    #[serde(rename = "copy")]
+    Copy,
+
+    /// Populate guest memory on first access.
+    #[serde(rename = "ondemand")]
+    OnDemand,
+
+    /// Map the snapshot memory privately and copy pages on write.
+    #[serde(rename = "copyonwrite")]
+    #[default]
+    CopyOnWrite,
+}
+
 /// Virtual machine memory configuration information.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct MemoryInfo {
@@ -1066,6 +1089,17 @@ pub struct MemoryInfo {
     /// Requires `echo 1 > /proc/sys/vm/overcommit_memory`
     #[serde(default)]
     pub enable_virtio_mem: bool,
+
+    /// Cloud Hypervisor guest-memory restore strategy.
+    #[serde(default)]
+    pub memory_restore_mode: MemoryRestoreMode,
+
+    /// Boot without a memory hotplug region (Cloud Hypervisor only).
+    ///
+    /// Cloud Hypervisor copy-on-write snapshot restore requires guest RAM
+    /// that has no hotplug region.
+    #[serde(default)]
+    pub disable_hotplug_memory: bool,
 
     /// Enable swap in guest.
     #[serde(default)]
@@ -1242,14 +1276,9 @@ impl MemoryInfo {
 
     /// Validates the memory configuration information.
     ///
-    /// This ensures that critical memory parameters like `default_memory`
-    /// and `memory_slots` are non-zero.
+    /// This ensures that critical memory parameters like `memory_slots`
+    /// are non-zero.
     pub fn validate(&self) -> Result<()> {
-        if self.default_memory == 0 {
-            return Err(std::io::Error::other(
-                "Configured memory size for guest VM is zero",
-            ));
-        }
         if self.memory_slots == 0 {
             return Err(std::io::Error::other(
                 "Configured memory slots for guest VM are zero",
@@ -1666,36 +1695,14 @@ pub struct RemoteInfo {
     pub default_gpu_model: String,
 }
 
-/// Configuration information for vm template.
+/// Guest memory backed by a host file.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct VmTemplateInfo {
-    /// Indicate whether the VM is being created as a template VM.
-    #[serde(default)]
-    pub boot_to_be_template: bool,
+pub struct FileBackedMemory {
+    /// Host path to the memory backing file.
+    pub path: String,
 
-    /// Indicate whether the VM should be created from an existing template VM.
-    #[serde(default)]
-    pub boot_from_template: bool,
-
-    /// memory_path is the memory file path of VM memory.
-    #[serde(default)]
-    pub memory_path: String,
-
-    /// device_state_path is the VM device state file path.
-    #[serde(default)]
-    pub device_state_path: String,
-}
-
-impl VmTemplateInfo {
-    /// Adjust the configuration information after loading from configuration file.
-    pub fn adjust_config(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Validate the configuration information.
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
+    /// Use a shared mapping when true and a private COW mapping when false.
+    pub shared: bool,
 }
 
 /// Configuration information for VM factory (templating, caches, etc.).
@@ -1817,9 +1824,9 @@ pub struct Hypervisor {
     #[serde(default, flatten)]
     pub remote_info: RemoteInfo,
 
-    /// vm template configuration information.
-    #[serde(default, flatten)]
-    pub vm_template: VmTemplateInfo,
+    /// Optional generic file-backed guest memory configuration.
+    #[serde(default)]
+    pub file_backed_memory: Option<FileBackedMemory>,
 
     /// VM factory configuration information.
     #[serde(default)]
@@ -1919,7 +1926,6 @@ impl ConfigOps for Hypervisor {
                 hv.network_info.adjust_config()?;
                 hv.security_info.adjust_config()?;
                 hv.shared_fs.adjust_config()?;
-                hv.vm_template.adjust_config()?;
                 resolve_path!(
                     hv.prefetch_list_path,
                     "prefetch_list_path `{}` is invalid: {}"
@@ -1988,7 +1994,6 @@ impl ConfigOps for Hypervisor {
                 hv.network_info.validate()?;
                 hv.security_info.validate()?;
                 hv.shared_fs.validate()?;
-                hv.vm_template.validate()?;
                 validate_path!(hv.path, "Hypervisor binary path `{}` is invalid: {}")?;
                 validate_path!(
                     hv.ctlpath,

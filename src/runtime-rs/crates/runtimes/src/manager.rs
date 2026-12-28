@@ -31,6 +31,7 @@ use kata_types::{
         hypervisor::{RootlessUser, SecurityInfo},
         Hypervisor, TomlConfig, KATA_PATH,
     },
+    k8s::container_type,
     mount::SHM_DEVICE,
     prefix_with_rootless_dir,
     rootless::{is_rootless, rootless_dir, set_rootless},
@@ -96,6 +97,7 @@ fn effective_log_level(enable_debug: bool, log_level: &str) -> &str {
 
 struct RuntimeHandlerManagerInner {
     id: String,
+    package_version: String,
     msg_sender: Sender<Message>,
     kata_tracer: Arc<Mutex<KataTracer>>,
     runtime_instance: Option<Arc<RuntimeInstance>>,
@@ -111,10 +113,11 @@ impl std::fmt::Debug for RuntimeHandlerManagerInner {
 }
 
 impl RuntimeHandlerManagerInner {
-    fn new(id: &str, msg_sender: Sender<Message>) -> Result<Self> {
+    fn new(id: &str, package_version: &str, msg_sender: Sender<Message>) -> Result<Self> {
         let tracer = KataTracer::new();
         Ok(Self {
             id: id.to_string(),
+            package_version: package_version.to_string(),
             msg_sender,
             kata_tracer: Arc::new(Mutex::new(tracer)),
             runtime_instance: None,
@@ -177,6 +180,9 @@ impl RuntimeHandlerManagerInner {
         spec: Option<&oci::Spec>,
         options: &Option<Vec<u8>>,
     ) -> Result<()> {
+        sandbox_config
+            .package_version
+            .clone_from(&self.package_version);
         init_runtime_handlers()?;
 
         // The namespace already exists. Hold it across config loading so a
@@ -335,11 +341,9 @@ impl RuntimeHandlerManagerInner {
         // the sandbox creation can reach here only once and the sandbox is created
         // so we can safely create the shim management socket right now
         // the unwrap here is safe because the runtime handler is correctly created
-        let shim_mgmt_svr = MgmtServer::new(
-            &self.id,
-            self.runtime_instance.as_ref().unwrap().sandbox.clone(),
-        )
-        .context(ERR_NO_SHIM_SERVER)?;
+        let shim_mgmt_svr =
+            MgmtServer::new(&self.id, self.runtime_instance.as_ref().unwrap().clone())
+                .context(ERR_NO_SHIM_SERVER)?;
 
         tokio::task::spawn(Arc::new(shim_mgmt_svr).run());
         info!(sl!(), "shim management http server starts");
@@ -378,10 +382,12 @@ impl std::fmt::Debug for RuntimeHandlerManager {
 }
 
 impl RuntimeHandlerManager {
-    pub fn new(id: &str, msg_sender: Sender<Message>) -> Result<Self> {
+    pub fn new(id: &str, package_version: &str, msg_sender: Sender<Message>) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(RwLock::new(RuntimeHandlerManagerInner::new(
-                id, msg_sender,
+                id,
+                package_version,
+                msg_sender,
             )?)),
         })
     }
@@ -405,6 +411,28 @@ impl RuntimeHandlerManager {
             );
             return Ok(CleanupOutcome::Done);
         }
+
+        let result = Self::cleanup_sandbox(&inner).await;
+        // keep_abnormal leaves everything in place, the restore workspace included.
+        if let Ok(CleanupOutcome::Skipped) = result {
+            return result;
+        }
+
+        // A restore can own disk storage before state.json exists or loads.
+        #[cfg(feature = "virt")]
+        let workspace = virt_container::sandbox::cleanup_restore_workspace(&inner.id)
+            .context("remove restore workspace");
+        #[cfg(not(feature = "virt"))]
+        let workspace: Result<()> = Ok(());
+        match (result, workspace) {
+            (Err(error), Err(workspace_error)) => {
+                Err(error.context(format!("{workspace_error:#}")))
+            }
+            (result, workspace) => result.and_then(|outcome| workspace.map(|()| outcome)),
+        }
+    }
+
+    async fn cleanup_sandbox(inner: &RuntimeHandlerManagerInner) -> Result<CleanupOutcome> {
         let sender = inner.msg_sender.clone();
         let sandbox_state = persist::from_disk::<SandboxState>(&inner.id)
             .context("failed to load the sandbox state")?;
@@ -432,6 +460,7 @@ impl RuntimeHandlerManager {
 
         let sandbox_args = SandboxRestoreArgs {
             sid: inner.id.clone(),
+            package_version: inner.package_version.clone(),
             toml_config: config,
             sender,
         };
@@ -511,6 +540,19 @@ impl RuntimeHandlerManager {
         // return if runtime instance has init
         if inner.runtime_instance.is_some() {
             return Ok(());
+        }
+
+        if let Some(snapshot_name) = spec.annotations().as_ref().and_then(|annotations| {
+            annotations.get(kata_types::annotations::KATA_ANNO_SNAPSHOT_NAME)
+        }) {
+            if snapshot_name.is_empty() {
+                return Err(anyhow!("snapshot-name annotation is empty"));
+            }
+            if !container_type(spec).is_pod_sandbox() {
+                return Err(anyhow!(
+                    "snapshot-name is supported only on pod sandbox tasks"
+                ));
+            }
         }
 
         let mut dns: Vec<String> = vec![];
@@ -597,6 +639,7 @@ impl RuntimeHandlerManager {
 
         let sandbox_config = SandboxConfig {
             sandbox_id: inner.id.clone(),
+            package_version: String::new(),
             dns,
             hostname: spec.hostname().clone().unwrap_or_default(),
             network_env,
@@ -632,6 +675,21 @@ impl RuntimeHandlerManager {
 
             Ok(SandboxResponse::CreateSandbox)
         } else {
+            let instance = self
+                .get_runtime_instance()
+                .await
+                .context("get runtime instance")?;
+            let mutates = matches!(
+                &req,
+                SandboxRequest::StartSandbox(_)
+                    | SandboxRequest::StopSandbox(_)
+                    | SandboxRequest::ShutdownSandbox(_)
+            );
+            let _operation = if mutates {
+                Some(instance.operation_lock.read().await)
+            } else {
+                None
+            };
             self.handler_sandbox_request(req)
                 .await
                 .context("handler request")
@@ -664,6 +722,7 @@ impl RuntimeHandlerManager {
                 .get_runtime_instance()
                 .await
                 .context("get runtime instance")?;
+            let _operation = instance.operation_lock.read().await;
 
             instance
                 .sandbox
@@ -696,12 +755,15 @@ impl RuntimeHandlerManager {
             saved.context("save the sandbox state")?;
 
             let container_manager = instance.container_manager.clone();
+            let sandbox = instance.sandbox.clone();
             let process_id =
                 ContainerProcess::new(&container_id, "").context("create container process")?;
             let pid = shim_pid.pid;
+            drop(_operation);
+            // The init process gets exactly one TaskExit publisher, registered
+            // here. StartProcess must not register a second init waiter.
             tokio::spawn(async move {
-                let result = instance
-                    .sandbox
+                let result = sandbox
                     .wait_process(container_manager, process_id, pid)
                     .await;
                 if let Err(e) = result {
@@ -747,6 +809,32 @@ impl RuntimeHandlerManager {
                 }
             }
 
+            let instance = self
+                .get_runtime_instance()
+                .await
+                .context("get runtime instance")?;
+            // Ordinary mutations share the read side; snapshot creation owns
+            // the write side. Calls that skip this gate join the agent
+            // generation barrier only when correctness requires them to remain
+            // logically pending across a snapshot.
+            let mutates = matches!(
+                &req,
+                TaskRequest::CloseProcessIO(_)
+                    | TaskRequest::DeleteProcess(_)
+                    | TaskRequest::ExecProcess(_)
+                    | TaskRequest::KillProcess(_)
+                    | TaskRequest::ShutdownContainer(_)
+                    | TaskRequest::StartProcess(_)
+                    | TaskRequest::PauseContainer(_)
+                    | TaskRequest::ResumeContainer(_)
+                    | TaskRequest::ResizeProcessPTY(_)
+                    | TaskRequest::UpdateContainer(_)
+            );
+            let _operation = if mutates {
+                Some(instance.operation_lock.read().await)
+            } else {
+                None
+            };
             self.handler_task_request(req)
                 .await
                 .context("handler TaskRequest")
@@ -759,14 +847,19 @@ impl RuntimeHandlerManager {
             .await
             .context("get runtime instance")?;
         let sandbox = instance.sandbox.clone();
+        let cm = instance.container_manager.clone();
 
         match req {
             SandboxRequest::CreateSandbox(req) => Err(anyhow!("Unreachable request {:?}", req)),
-            SandboxRequest::StartSandbox(_) => {
+            SandboxRequest::StartSandbox(req) => {
                 sandbox
                     .start()
                     .await
                     .context("start sandbox in sandbox handler")?;
+                sandbox
+                    .activate_restore(cm, &req.sandbox_id)
+                    .await
+                    .context("activate restored sandbox")?;
                 Ok(SandboxResponse::StartSandbox(StartSandboxInfo {
                     pid: std::process::id(),
                     create_time: Some(SystemTime::now()),
@@ -824,6 +917,10 @@ impl RuntimeHandlerManager {
             }
             TaskRequest::DeleteProcess(process_id) => {
                 let resp = cm.delete_process(&process_id).await.context("do delete")?;
+                sandbox
+                    .persist_runtime_state()
+                    .await
+                    .context("persist process deletion")?;
                 if process_id.process_type == ProcessType::Container {
                     let event = TaskDelete {
                         id: process_id.container_id().to_string(),
@@ -888,10 +985,17 @@ impl RuntimeHandlerManager {
                         .context("record the network rescan")?;
                 }
 
-                let shim_pid = cm
-                    .start_process(&process_id)
+                let restored = sandbox
+                    .activate_restore(cm.clone(), process_id.container_id())
                     .await
-                    .context("start process")?;
+                    .context("activate restored sandbox")?;
+                let shim_pid = if restored {
+                    cm.pid().await.context("get restored sandbox pid")?
+                } else {
+                    cm.start_process(&process_id)
+                        .await
+                        .context("start process")?
+                };
 
                 let pid = shim_pid.pid;
                 let process_type = process_id.process_type;
@@ -901,8 +1005,13 @@ impl RuntimeHandlerManager {
                 // container it queues behind the first waiter's teardown and
                 // then fails to find the deleted container.
                 if process_type == ProcessType::Exec {
+                    let wait_cm = cm.clone();
+                    let wait_process_id = process_id.clone();
+                    let wait_sandbox = sandbox.clone();
                     tokio::spawn(async move {
-                        let result = sandbox.wait_process(cm, process_id, pid).await;
+                        let result = wait_sandbox
+                            .wait_process(wait_cm, wait_process_id, pid)
+                            .await;
                         if let Err(e) = result {
                             error!(sl!(), "sandbox wait process error: {:?}", e);
                         }
@@ -920,6 +1029,13 @@ impl RuntimeHandlerManager {
                         .send(msg)
                         .await
                         .context("send task start event")?;
+                    cm.complete_synthetic_init(&process_id)
+                        .await
+                        .context("complete restored container")?;
+                    sandbox
+                        .persist_runtime_state()
+                        .await
+                        .context("persist container start")?;
                 }
 
                 Ok(TaskResponse::StartProcess(shim_pid))
@@ -1373,7 +1489,7 @@ mod tests {
         );
         assert!(!Path::new(KATA_PATH).join(&id).try_exists().unwrap());
         let (sender, _receiver) = channel(1);
-        let handler = RuntimeHandlerManager::new(&id, sender).unwrap();
+        let handler = RuntimeHandlerManager::new(&id, "test-package-version", sender).unwrap();
 
         assert_eq!(handler.cleanup().await.unwrap(), CleanupOutcome::Done);
         assert_eq!(handler.cleanup().await.unwrap(), CleanupOutcome::Done);
@@ -1384,7 +1500,7 @@ mod tests {
     async fn test_cleanup_rejects_invalid_sandbox_id() {
         for id in ["", "../sandbox", "/sandbox"] {
             let (sender, _receiver) = channel(1);
-            let handler = RuntimeHandlerManager::new(id, sender).unwrap();
+            let handler = RuntimeHandlerManager::new(id, "test-package-version", sender).unwrap();
             let err = handler
                 .cleanup()
                 .await
@@ -1471,7 +1587,8 @@ mod tests {
     #[tokio::test]
     async fn test_shutdown_without_runtime_instance_forces_exit() {
         let (sender, mut receiver) = channel::<Message>(8);
-        let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
+        let manager =
+            RuntimeHandlerManager::new("test-sid", "test-package-version", sender).unwrap();
 
         let resp = manager
             .handler_task_message(TaskRequest::ShutdownContainer(ShutdownRequest {
@@ -1560,6 +1677,23 @@ mod tests {
         async fn set_policy(&self, _policy: &str) -> Result<()> {
             unimplemented!()
         }
+        async fn snapshot(
+            &self,
+            _container_manager: Arc<dyn common::ContainerManager>,
+            _destination: &std::path::Path,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        async fn activate_restore(
+            &self,
+            _container_manager: Arc<dyn common::ContainerManager>,
+            _container_id: &str,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+        async fn persist_runtime_state(&self) -> Result<()> {
+            Ok(())
+        }
     }
 
     struct StartingContainerManager;
@@ -1639,6 +1773,25 @@ mod tests {
         async fn is_sandbox_container(&self, _process_id: &ContainerProcess) -> bool {
             false
         }
+        async fn snapshot_inventory(&self) -> Result<common::types::ContainerSnapshotInventory> {
+            unimplemented!()
+        }
+        async fn prepare_restored_container(
+            &self,
+            _target: &common::types::HostContainerId,
+            _source: &common::types::GuestContainerId,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        async fn mark_restored_container_running(
+            &self,
+            _target: &common::types::HostContainerId,
+        ) -> Result<common::types::PID> {
+            unimplemented!()
+        }
+        async fn complete_synthetic_init(&self, _process: &ContainerProcess) -> Result<()> {
+            Ok(())
+        }
     }
 
     // CreateContainer already spawns the waiter for a container, so a second
@@ -1654,13 +1807,15 @@ mod tests {
         #[case] waiter_expected: bool,
     ) {
         let (sender, _receiver) = channel::<Message>(8);
-        let manager = RuntimeHandlerManager::new("test-sid", sender).unwrap();
+        let manager =
+            RuntimeHandlerManager::new("test-sid", "test-package-version", sender).unwrap();
         let (waiters_tx, mut waiters_rx) = tokio::sync::mpsc::unbounded_channel();
         manager.inner.write().await.runtime_instance = Some(Arc::new(RuntimeInstance {
             sandbox: Arc::new(WaiterRecordingSandbox {
                 waiters: waiters_tx,
             }),
             container_manager: Arc::new(StartingContainerManager),
+            operation_lock: Arc::new(tokio::sync::RwLock::new(())),
         }));
 
         let process_id = ContainerProcess::new("test-cid", exec_id).unwrap();

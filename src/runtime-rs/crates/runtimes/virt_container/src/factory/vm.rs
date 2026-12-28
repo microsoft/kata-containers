@@ -163,6 +163,7 @@ impl TemplateVm {
     fn new_empty_sandbox_config() -> SandboxConfig {
         SandboxConfig {
             sandbox_id: String::new(),
+            package_version: String::new(),
             hostname: String::new(),
             dns: Vec::new(),
             network_env: SandboxNetworkEnv::default(),
@@ -228,6 +229,7 @@ impl TemplateVm {
             resource_manager.clone(),
             sandbox_config,
             factory,
+            Arc::new(crate::restore::RestoreContext::new(&sid)),
         )
         .await
         .context("build sandbox")?;
@@ -326,8 +328,11 @@ impl TemplateVm {
     }
 
     /// Save a VM to persistent disk.
-    pub async fn save(&self) -> Result<()> {
-        self.hypervisor.save_vm().await.context("save vm")
+    pub async fn save(&self, snapshot_dir: &std::path::Path) -> Result<()> {
+        self.hypervisor
+            .save_vm(snapshot_dir)
+            .await
+            .context("save vm")
     }
 
     /// Resume resumes a paused VM.

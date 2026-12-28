@@ -8,7 +8,7 @@ on:
     # Allow manual triggering
   push:
     branches:
-      - main
+      - up/4.4.0
     paths:
       - 'tools/packaging/kubectl/Dockerfile'
       - '.github/workflows/build-kubectl-image.yaml'

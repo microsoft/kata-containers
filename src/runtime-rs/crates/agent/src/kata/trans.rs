@@ -20,13 +20,13 @@ use crate::{
         GetIPTablesRequest, GetIPTablesResponse, GuestDetailsResponse, HealthCheckResponse,
         HugetlbStats, IPAddress, IPFamily, Interface, Interfaces, KernelModule,
         MemHotplugByProbeRequest, MemoryData, MemoryStats, MetricsResponse, NetworkStats,
-        OnlineCPUMemRequest, PidsStats, ReadStreamRequest, ReadStreamResponse,
-        RemoveContainerRequest, ReseedRandomDevRequest, ResizeVolumeRequest, Route, Routes,
-        SetGuestDateTimeRequest, SetIPTablesRequest, SetIPTablesResponse, SharedMount,
-        SignalProcessRequest, StatsContainerResponse, Storage, StringUser, ThrottlingData,
-        TtyWinResizeRequest, UpdateContainerRequest, UpdateInterfaceRequest, UpdateRoutesRequest,
-        VersionCheckResponse, VolumeStatsRequest, VolumeStatsResponse, WaitProcessRequest,
-        WriteStreamRequest,
+        OnlineCPUMemRequest, PidsStats, PrepareGuestMountRequest, ReadStreamRequest,
+        ReadStreamResponse, RemoveContainerRequest, ReseedRandomDevRequest, ResizeVolumeRequest,
+        Route, Routes, SetGuestDateTimeRequest, SetHostnameRequest, SetIPTablesRequest,
+        SetIPTablesResponse, SharedMount, SignalProcessRequest, StatsContainerResponse, Storage,
+        StringUser, ThrottlingData, TtyWinResizeRequest, UpdateContainerRequest,
+        UpdateInterfaceRequest, UpdateRoutesRequest, VersionCheckResponse, VolumeStatsRequest,
+        VolumeStatsResponse, WaitProcessRequest, WriteStreamRequest,
     },
     GetDiagnosticDataRequest, GetDiagnosticDataResponse, GetGuestDetailsRequest, OomEventResponse,
     SetPolicyRequest, WaitProcessResponse, WriteStreamResponse,
@@ -177,8 +177,8 @@ impl From<types::IPAddress> for IPAddress {
     fn from(src: types::IPAddress) -> Self {
         Self {
             family: src.family.unwrap().into(),
-            address: "".to_string(),
-            mask: "".to_string(),
+            address: src.address,
+            mask: src.mask,
         }
     }
 }
@@ -284,6 +284,16 @@ impl From<CreateContainerRequest> for agent::CreateContainerRequest {
             stdin_port: from.stdin_port.unwrap_or_default(),
             stdout_port: from.stdout_port.unwrap_or_default(),
             stderr_port: from.stderr_port.unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<PrepareGuestMountRequest> for agent::PrepareGuestMountRequest {
+    fn from(from: PrepareGuestMountRequest) -> Self {
+        Self {
+            path: from.path,
+            directory: from.directory,
             ..Default::default()
         }
     }
@@ -735,6 +745,15 @@ impl From<SetGuestDateTimeRequest> for agent::SetGuestDateTimeRequest {
     }
 }
 
+impl From<SetHostnameRequest> for agent::SetHostnameRequest {
+    fn from(from: SetHostnameRequest) -> Self {
+        Self {
+            hostname: from.hostname,
+            ..Default::default()
+        }
+    }
+}
+
 impl From<GetGuestDetailsRequest> for agent::GuestDetailsRequest {
     fn from(from: GetGuestDetailsRequest) -> Self {
         Self {
@@ -804,6 +823,7 @@ impl From<CopyFileRequest> for agent::CopyFileRequest {
             gid: from.gid,
             offset: from.offset,
             data: from.data,
+            preserve_inode: from.preserve_inode,
             ..Default::default()
         }
     }
@@ -920,5 +940,39 @@ impl From<AddSwapPathRequest> for agent::AddSwapPathRequest {
             path: from.path,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_file_preserves_inode_option() {
+        for preserve_inode in [false, true] {
+            let request = CopyFileRequest {
+                preserve_inode,
+                ..Default::default()
+            };
+
+            assert_eq!(
+                agent::CopyFileRequest::from(request).preserve_inode,
+                preserve_inode
+            );
+        }
+    }
+
+    #[test]
+    fn ip_address_round_trip_preserves_address_and_mask() {
+        let address = IPAddress {
+            family: IPFamily::V4,
+            address: "10.244.0.34".to_string(),
+            mask: "16".to_string(),
+        };
+
+        assert_eq!(
+            IPAddress::from(types::IPAddress::from(address.clone())),
+            address
+        );
     }
 }

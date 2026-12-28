@@ -13,6 +13,13 @@ shimv2
 SPDK
 upcall
 virtcontainers
+confpods
+ConfPods
+igvm
+IGVM
+crictl
+MSRC
+msrc
 
 # Open source projects
 bootc
@@ -143,6 +150,7 @@ snapshotters
 StratoVirt
 TOCTOU
 unbootable
+upstreamed
 userspace
 eBPF
 dwarves

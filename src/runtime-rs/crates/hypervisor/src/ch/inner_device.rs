@@ -43,7 +43,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::fd::IntoRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -143,6 +143,14 @@ impl CloudHypervisorInner {
         }
     }
 
+    pub(crate) async fn remove_restored_device(&mut self, device_id: &str) -> Result<()> {
+        let rm_data = VmRemoveDeviceData {
+            id: device_id.to_string(),
+        };
+        cloud_hypervisor_vm_device_remove(&self.api_socket, rm_data).await?;
+        Ok(())
+    }
+
     pub(crate) async fn update_device(&mut self, _device: DeviceType) -> Result<()> {
         Ok(())
     }
@@ -202,7 +210,7 @@ impl CloudHypervisorInner {
 
         let device_config = DeviceConfig {
             path: PathBuf::from(sysfsdev),
-            iommu: false.into(),
+            iommu: false,
             ..Default::default()
         };
 
@@ -445,7 +453,7 @@ impl CloudHypervisorInner {
                     let sysfsdev = primary_device.sysfs_path.clone();
                     let device_config = DeviceConfig {
                         path: PathBuf::from(sysfsdev),
-                        iommu: false.into(),
+                        iommu: false,
                         ..Default::default()
                     };
                     info!(
@@ -552,12 +560,15 @@ impl TryFrom<BlockConfigModern> for DiskConfig {
             sparse: true,
             image_type,
             backing_files,
+            extent_anchor_path: blkcfg.extent_anchor_path,
             ..Default::default()
         };
 
         Ok(disk_config)
     }
 }
+
+const VMDK_DESCRIPTOR_MODE: u32 = 0o600;
 
 // Write the descriptor text file for a VMDK layout to the specified path
 fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()> {
@@ -568,12 +579,20 @@ fn write_vmdk_descriptor(descriptor_path: &Path, vmdk: &VmdkConfig) -> Result<()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o644)
+        .mode(VMDK_DESCRIPTOR_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(descriptor_path)
         .with_context(|| {
             format!(
                 "create VMDK descriptor {} for cloud-hypervisor",
+                descriptor_path.display()
+            )
+        })?;
+    // mode() only applies to a newly created file; also tighten a reused one.
+    file.set_permissions(std::fs::Permissions::from_mode(VMDK_DESCRIPTOR_MODE))
+        .with_context(|| {
+            format!(
+                "set permissions on VMDK descriptor {}",
                 descriptor_path.display()
             )
         })?;
@@ -736,6 +755,26 @@ mod tests {
     }
 
     #[test]
+    fn test_vmdk_descriptor_is_private_on_creation_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let descriptor = dir.path().join("merged_fs.vmdk");
+        let mut vmdk = VmdkConfig::default();
+        vmdk.push_extent(dir.path().join("layer.erofs").to_str().unwrap(), 8, 0);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        write_vmdk_descriptor(&descriptor, &vmdk).unwrap();
+        assert_eq!(mode(&descriptor), 0o600);
+
+        // A descriptor left world-readable by an earlier attempt must not stay so.
+        std::fs::set_permissions(&descriptor, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_vmdk_descriptor(&descriptor, &vmdk).unwrap();
+        assert_eq!(mode(&descriptor), 0o600);
+        assert!(std::fs::read_to_string(&descriptor)
+            .unwrap()
+            .starts_with("# Disk DescriptorFile"));
+    }
+
+    #[test]
     fn test_disk_queue_size_overflow() {
         assert!(DiskConfig::try_from(BlockConfigModern {
             queue_size: u16::MAX as u32 + 1,
@@ -820,5 +859,26 @@ mod tests {
                 assert!(error.to_string().contains("must be normalized"));
             }
         }
+    }
+
+    #[test]
+    fn test_vmdk_extent_anchor_to_diskconfig() {
+        let disk = DiskConfig::try_from(BlockConfigModern {
+            path_on_host: "/run/kata/merged_fs.vmdk".to_string(),
+            source: BlockSourceFormat::Vmdk(VmdkConfig::default()),
+            extent_anchor_path: Some("/".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(disk.image_type, ImageType::FlatVmdk);
+        assert!(disk.backing_files);
+        assert_eq!(disk.extent_anchor_path, Some("/".into()));
+        let disk_json = serde_json::to_value(disk).unwrap();
+        assert_eq!(disk_json["image_type"], "FlatVmdk");
+        assert_eq!(disk_json["extent_anchor_path"], "/");
+
+        let raw = DiskConfig::try_from(BlockConfigModern::default()).unwrap();
+        assert!(raw.extent_anchor_path.is_none());
     }
 }
