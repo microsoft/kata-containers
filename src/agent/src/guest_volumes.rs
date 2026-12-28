@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use kata_types::device::{
     DRIVER_BLK_CCW_TYPE, DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE,
 };
+use kata_types::mount::KATA_WATCHABLE_CONFIGMAP_MOUNT;
 use oci_spec::runtime::Spec;
 use protocols::agent::Storage;
 
@@ -69,6 +70,20 @@ fn do_setup_guest_volumes(
     storages: &mut [Storage],
     spec: &mut Spec,
 ) -> Result<()> {
+    for mount in spec.mounts().iter().flatten() {
+        if mount
+            .options()
+            .iter()
+            .flatten()
+            .any(|option| option == KATA_WATCHABLE_CONFIGMAP_MOUNT)
+        {
+            bail!(
+                "watchable ConfigMap updates are not supported for {:?}",
+                mount.destination()
+            );
+        }
+    }
+
     for storage in storages {
         if !storage.mount_point.is_empty() {
             if Path::new(&storage.mount_point).starts_with(volumes_dir) {
@@ -366,6 +381,18 @@ mod tests {
             &mut spec
         )
         .is_err());
+    }
+
+    #[test]
+    fn marked_configmap_cannot_silently_become_immutable() {
+        let dir = tempdir().unwrap();
+        let mut mount = mount("/config", "02/00");
+        mount.set_options(Some(vec![KATA_WATCHABLE_CONFIGMAP_MOUNT.into()]));
+        let mut spec = spec_with(vec![mount]);
+        let mut storages = [storage(DRIVER_BLK_PCI_TYPE, "02/00")];
+        let err = do_setup_guest_volumes(dir.path(), &mut storages, &mut spec).unwrap_err();
+        assert!(err.to_string().contains("watchable ConfigMap updates"));
+        assert!(storages[0].mount_point.is_empty());
     }
 
     #[test]

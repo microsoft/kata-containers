@@ -1,0 +1,36 @@
+{
+  "cases": [
+    {
+      "description": "require the marker on the opted-in ConfigMap mount",
+      "allowed": false,
+      "base": "create-container"
+    },
+    {
+      "description": "reject a second mount of the watchable ConfigMap device",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {"op": "add", "path": "/OCI/Mounts/12/options/-", "value": "X-kata.watchable-configmap"},
+        {"op": "replace", "path": "/OCI/Mounts/13/source", "value": "0:1"},
+        {"op": "remove", "path": "/storages/3"}
+      ]
+    },
+    {
+      "description": "reject the update marker on the Secret even if the ConfigMap opted in",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {"op": "add", "path": "/OCI/Mounts/12/options/-", "value": "X-kata.watchable-configmap"},
+        {"op": "add", "path": "/OCI/Mounts/13/options/-", "value": "X-kata.watchable-configmap"}
+      ]
+    },
+    {
+      "description": "allow the marker only on the opted-in ConfigMap",
+      "allowed": true,
+      "base": "create-container",
+      "patch": [
+        {"op": "add", "path": "/OCI/Mounts/12/options/-", "value": "X-kata.watchable-configmap"}
+      ]
+    }
+  ]
+}

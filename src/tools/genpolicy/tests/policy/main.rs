@@ -644,6 +644,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_container_watchable_configmap_opt_in() {
+        runtests_variant(
+            "createcontainer/volumes/guest_volumes",
+            &Variant {
+                pod_patch: json_patch(serde_json::json!([
+                    {"op": "add", "path": "/metadata/annotations/io.katacontainers.watchable-configmap-mounts",
+                     "value": r#"{"gid":["/cm"]}"#}
+                ])),
+                cases: "testcases-watchable-configmap.json",
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn test_create_container_volumes_emptydir_subpath() {
         runtests("createcontainer/volumes/emptydir_subpath").await;
     }

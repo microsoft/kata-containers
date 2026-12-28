@@ -38,6 +38,14 @@ Genpolicy checks sandbox lifecycle and identity for `SetSandboxHosts`, not the h
 
 By default, `guest_volumes.enabled` expects dm-verity-protected EROFS images for ConfigMap, Secret, projected, and Downward API volumes on `runtime-rs` without a shared filesystem. Use a non-confidential platform or Go runtime drop-in for runtimes that share or copy these volumes instead.
 
+The policy opt-in for ConfigMap updates is the pod annotation
+`io.katacontainers.watchable-configmap-mounts`. Its value is a JSON object
+mapping container names to lists of mount destinations, for example
+`'{"app":["/etc/app-config"]}'`. Only whole-directory ConfigMap mounts with
+default propagation are eligible. Other mounts remain immutable by default.
+The annotation currently generates policy for the update marker; it does not
+enable live updates until the runtime and agent are wired to use it.
+
 Genpolicy denies `CopyFile` by default. The non-confidential platform and Go runtime drop-ins allow it for paths that match the shared-container path prefix.
 
 Request/exec overrides (e.g. allowing `kubectl exec` or specific ttRPC requests) are not shipped as drop-in examples; build your own drop-in or merge the needed `request_defaults` into a local file in `genpolicy-settings.d/`.

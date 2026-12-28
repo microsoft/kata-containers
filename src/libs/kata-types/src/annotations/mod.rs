@@ -272,6 +272,10 @@ pub const KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_CACHE_SIZE: &str =
 /// A sandbox annotation to pass options to virtiofsd daemon.
 pub const KATA_ANNO_CFG_HYPERVISOR_VIRTIO_FS_EXTRA_ARGS: &str =
     "io.katacontainers.config.hypervisor.virtio_fs_extra_args";
+/// Pod annotation mapping container names to ConfigMap mount destinations.
+pub const KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS: &str =
+    "io.katacontainers.watchable-configmap-mounts";
+
 /// The initdata annotation passed in when CVM launchs
 pub const KATA_ANNO_CFG_HYPERVISOR_INIT_DATA: &str =
     "io.katacontainers.config.hypervisor.cc_init_data";

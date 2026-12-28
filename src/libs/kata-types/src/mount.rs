@@ -43,6 +43,9 @@ pub const KATA_VOLUME_OVERLAYFS_CREATE_DIR: &str =
 /// Key to request filesystem creation for a fresh block volume.
 pub const KATA_BLOCK_VOLUME_CREATE_FS: &str = "create_filesystem";
 
+/// Agent-only OCI mount option for a policy-authorized, updatable EROFS ConfigMap.
+pub const KATA_WATCHABLE_CONFIGMAP_MOUNT: &str = "X-kata.watchable-configmap";
+
 /// SANDBOX_BIND_MOUNTS_DIR is for sandbox bindmounts
 pub const SANDBOX_BIND_MOUNTS_DIR: &str = "sandbox-mounts";
 

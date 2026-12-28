@@ -16,7 +16,9 @@ use crate::secret;
 use crate::utils;
 use crate::yaml;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
+use kata_types::annotations::KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS;
+use kata_types::mount::KATA_WATCHABLE_CONFIGMAP_MOUNT;
 use log::debug;
 use oci_spec::runtime as oci;
 use protocols::agent;
@@ -708,13 +710,25 @@ impl AgentPolicy {
         let settings = &self.config.settings;
         // k8s_resource_init() only adds a pause container for the Task API.
         let has_pause = settings.cluster_config.runtime_api == RuntimeApi::Task;
+        let watchable_mounts = watchable_configmap_mounts(
+            resource,
+            &yaml_containers[usize::from(has_pause)..],
+            settings.guest_volumes.enabled,
+        )
+        .unwrap_or_else(|err| panic!("{KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS}: {err:#}"));
 
         for (i, yaml_container) in yaml_containers.iter().enumerate() {
             debug!("generate_initdata_anno: ========================= Container {i}");
+            let is_pause = has_pause && i == 0;
             policy_containers.push(self.get_container_policy(
                 resource,
                 yaml_container,
-                has_pause && i == 0,
+                is_pause,
+                if is_pause {
+                    None
+                } else {
+                    watchable_mounts.get(&yaml_container.name)
+                },
             ));
         }
 
@@ -747,11 +761,12 @@ impl AgentPolicy {
         encoded
     }
 
-    pub fn get_container_policy(
+    fn get_container_policy(
         &self,
         resource: &dyn yaml::K8sResource,
         yaml_container: &pod::Container,
         is_pause_container: bool,
+        watchable_mounts: Option<&BTreeSet<String>>,
     ) -> ContainerPolicy {
         let c_settings = self
             .config
@@ -800,6 +815,18 @@ impl AgentPolicy {
             yaml_container,
             &self.config.settings,
         );
+        for destination in watchable_mounts.into_iter().flatten() {
+            let mut matches = mounts
+                .iter_mut()
+                .filter(|mount| &mount.destination == destination);
+            let mount = matches.next().filter(|m| m.source == GUEST_VOLUME_SOURCE);
+            match (mount, matches.next()) {
+                (Some(mount), None) => mount.options.push(KATA_WATCHABLE_CONFIGMAP_MOUNT.into()),
+                _ => panic!(
+                    "{KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS}: {destination:?} must have one EROFS mount in policy"
+                ),
+            }
+        }
 
         let mut linux = containerd::get_linux(is_privileged);
         linux.Namespaces = get_kata_namespaces(is_pause_container, use_host_network);
@@ -1382,6 +1409,60 @@ fn substitute_arg_env_variables(arg: &mut String, env: &Vec<String>) {
     }
 }
 
+fn watchable_configmap_mounts(
+    resource: &dyn yaml::K8sResource,
+    containers: &[pod::Container],
+    guest_volumes_enabled: bool,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let Some(annotation) = resource
+        .get_annotations()
+        .as_ref()
+        .and_then(|annotations| annotations.get(KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS))
+    else {
+        return Ok(BTreeMap::new());
+    };
+    ensure!(guest_volumes_enabled, "requires guest EROFS volumes");
+    let requested: BTreeMap<String, Vec<String>> = serde_json::from_str(annotation)
+        .context("expected a JSON object of container mount paths")?;
+    let volumes = resource.get_pod_spec().volumes.as_deref().unwrap_or(&[]);
+    requested
+        .into_iter()
+        .map(|(name, paths)| {
+            let container = containers
+                .iter()
+                .find(|container| container.name == name)
+                .with_context(|| format!("unknown container {name:?}"))?;
+            let mounts = container.volumeMounts.as_deref().unwrap_or(&[]);
+            let mut destinations = BTreeSet::new();
+            for path in paths {
+                ensure!(
+                    !path.contains("..")
+                        && path.strip_prefix('/').is_some_and(|relative| {
+                            relative.split('/').all(|part| !part.is_empty() && part != ".")
+                        }),
+                    "invalid mount destination {name}:{path}"
+                );
+                ensure!(destinations.insert(path.clone()), "duplicate mount {name}:{path}");
+                let mut matching = mounts.iter().filter(|mount| mount.mountPath == path);
+                let mount = matching
+                    .next()
+                    .with_context(|| format!("unknown mount {name}:{path}"))?;
+                ensure!(
+                    matching.next().is_none()
+                        && mount.subPath.is_none()
+                        && mount.subPathExpr.is_none()
+                        && matches!(mount.mountPropagation.as_deref(), None | Some("None"))
+                        && volumes.iter().any(|volume| {
+                            volume.name == mount.name && volume.configMap.is_some()
+                        }),
+                    "{name}:{path} must be an unambiguous whole-directory ConfigMap mount with default propagation"
+                );
+            }
+            Ok((name, destinations))
+        })
+        .collect()
+}
+
 fn get_container_annotations(
     resource: &dyn yaml::K8sResource,
     yaml_container: &pod::Container,
@@ -1477,6 +1558,45 @@ pub fn get_kata_namespaces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchable_configmap_opt_in_rejects_unsupported_mounts() {
+        let mut pod: pod::Pod = serde_yaml::from_str(
+            r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: test
+spec:
+  containers:
+  - name: app
+    image: example:latest
+    volumeMounts:
+    - {name: cm, mountPath: /config}
+    - {name: cm, mountPath: /single, subPathExpr: key}
+    - {name: secret, mountPath: /secret}
+  volumes:
+  - name: cm
+    configMap: {name: cm}
+  - name: secret
+    secret: {secretName: secret}
+"#,
+        )
+        .unwrap();
+        for (annotation, expected_error) in [
+            (r#"{"app":["/secret"]}"#, "whole-directory ConfigMap"),
+            (r#"{"app":["/single"]}"#, "whole-directory ConfigMap"),
+            (r#"{"app":["/missing"]}"#, "unknown mount"),
+            (r#"{"other":["/config"]}"#, "unknown container"),
+        ] {
+            pod.metadata.annotations = Some(BTreeMap::from([(
+                KATA_ANNO_WATCHABLE_CONFIGMAP_MOUNTS.to_owned(),
+                annotation.to_owned(),
+            )]));
+            let error = watchable_configmap_mounts(&pod, &pod.spec.containers, true).unwrap_err();
+            assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+        }
+    }
 
     fn pod_security_context(yaml: &str) -> pod::PodSecurityContext {
         serde_yaml::from_str(yaml).unwrap()

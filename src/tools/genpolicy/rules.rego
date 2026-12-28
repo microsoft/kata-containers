@@ -1121,8 +1121,21 @@ allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
     some i_storage in i_storages
     is_guest_volume_storage(i_storage)
     i_storage.source == i_mount.source
+    allow_guest_volume_source_use(i_mount, i_storages)
 
     print("allow_mount 3: true, p_index =", p_index)
+}
+
+allow_guest_volume_source_use(i_mount, _) if {
+    not "X-kata.watchable-configmap" in i_mount.options
+}
+
+# An updatable mount owns its initial device. Neither another storage entry nor
+# another OCI mount may use that address in the same create request.
+allow_guest_volume_source_use(i_mount, i_storages) if {
+    "X-kata.watchable-configmap" in i_mount.options
+    count([s | some s in i_storages; s.source == i_mount.source]) == 1
+    count([m | some m in input.OCI.Mounts; m.source == i_mount.source]) == 1
 }
 
 check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {

@@ -477,6 +477,14 @@
   },
   "cases": [
     {
+      "description": "reject an update marker when the workload did not opt in",
+      "allowed": false,
+      "base": "create-container",
+      "patch": [
+        {"op": "add", "path": "/OCI/Mounts/12/options/-", "value": "X-kata.watchable-configmap"}
+      ]
+    },
+    {
       "description": "watchable volumes mounted by the guest from verified EROFS images",
       "allowed": true,
       "base": "create-container"
