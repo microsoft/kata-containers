@@ -345,7 +345,7 @@ impl AgentService {
         // here, the agent will rely on rustjail (using the oci.Mounts
         // list) to bind mount all of them inside the container.
         let mut storages = req.storages.clone();
-        setup_guest_volumes(&cid, &mut storages, &mut oci)?;
+        setup_guest_volumes(&mut storages, &mut oci)?;
 
         let m = add_storages(
             sl(),

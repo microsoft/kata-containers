@@ -8,8 +8,8 @@
 //!
 //! The host sends such a volume as a block storage without a mount point, and
 //! uses the storage source - the device address - as the source of the
-//! container mounts. The agent picks the guest mount point, enforces how the
-//! image gets mounted, and rejects images holding anything other than
+//! container mounts. The agent picks a random guest mount point, enforces how
+//! the image gets mounted, and rejects images holding anything other than
 //! directories and regular files.
 
 use std::fs;
@@ -21,8 +21,8 @@ use kata_types::device::{
 };
 use oci_spec::runtime::Spec;
 use protocols::agent::Storage;
-use safe_path::scoped_join;
 
+use crate::guest_files::random_mount_source;
 use crate::network::KATA_GUEST_SANDBOX_DIR;
 use crate::storage::{multi_layer_erofs::is_dmverity_enabled, X_KATA_PREFIX};
 
@@ -55,17 +55,16 @@ pub fn is_guest_volume(mount_point: &str) -> bool {
 
 /// Picks a guest mount point for each block storage that the host sent
 /// without one, and points the container mounts that use the storage there.
-pub fn setup_guest_volumes(cid: &str, storages: &mut [Storage], spec: &mut Spec) -> Result<()> {
-    do_setup_guest_volumes(&guest_volumes_dir(), cid, storages, spec)
+pub fn setup_guest_volumes(storages: &mut [Storage], spec: &mut Spec) -> Result<()> {
+    do_setup_guest_volumes(&guest_volumes_dir(), storages, spec)
 }
 
 fn do_setup_guest_volumes(
     volumes_dir: &Path,
-    cid: &str,
     storages: &mut [Storage],
     spec: &mut Spec,
 ) -> Result<()> {
-    for (index, storage) in storages.iter_mut().enumerate() {
+    for storage in storages {
         if !storage.mount_point.is_empty() {
             if Path::new(&storage.mount_point).starts_with(volumes_dir) {
                 bail!(
@@ -79,7 +78,7 @@ fn do_setup_guest_volumes(
         check_guest_volume_storage(storage)?;
 
         fs::create_dir_all(volumes_dir).with_context(|| format!("create {volumes_dir:?}"))?;
-        let mount_point = scoped_join(volumes_dir, format!("{cid}-{index}"))?;
+        let mount_point = random_mount_source(volumes_dir)?;
         let mut used = false;
 
         for m in spec.mounts_mut().iter_mut().flatten() {
@@ -269,7 +268,10 @@ mod tests {
             ),
         ]);
 
-        do_setup_guest_volumes(&volumes_dir, "cid", &mut storages, &mut spec).unwrap();
+        let mut retry_storages = storages.clone();
+        let mut retry_spec = spec.clone();
+        do_setup_guest_volumes(&volumes_dir, &mut storages, &mut spec).unwrap();
+        do_setup_guest_volumes(&volumes_dir, &mut retry_storages, &mut retry_spec).unwrap();
 
         // Storages that come with a mount point are left alone.
         assert_eq!(
@@ -277,11 +279,15 @@ mod tests {
             "/run/kata-containers/sandbox/storage/x"
         );
 
-        for (index, storage) in storages.iter().enumerate().skip(1) {
-            assert_eq!(
-                Path::new(&storage.mount_point),
-                volumes_dir.join(format!("cid-{index}"))
-            );
+        let mount_sources = sources(&spec);
+        assert_eq!(mount_sources[0], Path::new(shared));
+        assert_ne!(mount_sources[1], mount_sources[2]);
+        for (storage, source) in storages[1..].iter().zip(&mount_sources[1..]) {
+            assert_eq!(Path::new(&storage.mount_point), source);
+            assert_eq!(source.parent(), Some(volumes_dir.as_path()));
+            let name = source.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), 32);
+            assert!(name.bytes().all(|byte| byte.is_ascii_hexdigit()));
             assert_eq!(
                 storage.options,
                 vec![
@@ -295,14 +301,9 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            sources(&spec),
-            vec![
-                PathBuf::from(shared),
-                volumes_dir.join("cid-1"),
-                volumes_dir.join("cid-2"),
-            ]
-        );
+        assert!(sources(&retry_spec)[1..]
+            .iter()
+            .all(|path| !mount_sources.contains(path)));
 
         let options: Vec<Vec<String>> = spec
             .mounts()
@@ -340,7 +341,7 @@ mod tests {
         ] {
             let mut spec = spec_with(vec![mount("/etc/config", "02/00")]);
             assert!(
-                do_setup_guest_volumes(&volumes_dir, "cid", &mut [bad.clone()], &mut spec).is_err(),
+                do_setup_guest_volumes(&volumes_dir, &mut [bad.clone()], &mut spec).is_err(),
                 "{:?}",
                 bad
             );
@@ -350,29 +351,16 @@ mod tests {
         let mut reserved = storage(DRIVER_BLK_PCI_TYPE, "02/00");
         reserved.mount_point = volumes_dir.join("cid-0").display().to_string();
         let mut spec = spec_with(vec![mount("/etc/config", "02/00")]);
-        assert!(do_setup_guest_volumes(&volumes_dir, "cid", &mut [reserved], &mut spec).is_err());
+        assert!(do_setup_guest_volumes(&volumes_dir, &mut [reserved], &mut spec).is_err());
 
         // A volume that no container mount uses.
         let mut spec = spec_with(vec![mount("/etc/config", "03/00")]);
         assert!(do_setup_guest_volumes(
             &volumes_dir,
-            "cid",
             &mut [storage(DRIVER_BLK_PCI_TYPE, "02/00")],
             &mut spec
         )
         .is_err());
-    }
-
-    #[test]
-    fn test_setup_guest_volumes_cannot_escape() {
-        let dir = tempdir().unwrap();
-        let volumes_dir = dir.path().join("volumes");
-
-        let mut storages = [storage(DRIVER_BLK_PCI_TYPE, "02/00")];
-        let mut spec = spec_with(vec![mount("/etc/config", "02/00")]);
-        do_setup_guest_volumes(&volumes_dir, "../../etc", &mut storages, &mut spec).unwrap();
-
-        assert!(Path::new(&storages[0].mount_point).starts_with(&volumes_dir));
     }
 
     #[test]
