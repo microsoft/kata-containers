@@ -445,11 +445,17 @@ impl ResourceManagerInner {
     }
 
     pub async fn activate_restore_network(&self) -> Result<()> {
-        self.network
+        let network = self
+            .network
             .as_ref()
             .ok_or_else(|| anyhow!("restore network was not prepared"))?
-            .activate_restore()
-            .await
+            .clone();
+        on_network_thread(move || {
+            let rt = runtime::Builder::new_current_thread().enable_io().build()?;
+            rt.block_on(network.activate_restore())
+                .context("activate restore network")
+        })
+        .await
     }
 
     pub async fn refresh_restore_mounts(&self, mounts: &[(PathBuf, String)]) -> Result<()> {
