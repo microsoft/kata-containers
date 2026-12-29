@@ -160,9 +160,10 @@
               "options": [
                 "rbind",
                 "rprivate",
-                "rw"
+                "rw",
+                "X-kata.guest-directory"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-c26fcab88aa5d50b-data",
+              "source": "",
               "type_": "bind"
             },
             {
@@ -170,9 +171,10 @@
               "options": [
                 "rbind",
                 "rprivate",
-                "rw"
+                "rw",
+                "X-kata.guest-directory"
               ],
-              "source": "/run/kata-containers/shared/containers/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855-d62fcc4f2e8b5659-node-conf",
+              "source": "",
               "type_": "bind"
             },
             {
