@@ -1,0 +1,70 @@
+{
+  "bases": {
+    "copy-file": {
+      "kind": "CopyFileRequest",
+      "request": {
+        "file_type": "Regular",
+        "path": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-resolv.conf"
+      }
+    }
+  },
+  "cases": [
+    {
+      "description": "denied by default: copy initiated by k8s mount",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": []
+    },
+    {
+      "description": "denied by default: a dirname can have trailing dots",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/path",
+          "value": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-foo../bar"
+        }
+      ]
+    },
+    {
+      "description": "denied by default: directory in top-level shared directory",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/file_type",
+          "value": "Directory"
+        },
+        {
+          "op": "replace",
+          "path": "/path",
+          "value": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-foo"
+        }
+      ]
+    },
+    {
+      "description": "denied by default: symlink beneath top-level shared directory",
+      "base": "copy-file",
+      "allowed": false,
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/file_type",
+          "value": "Symlink"
+        },
+        {
+          "op": "replace",
+          "path": "/path",
+          "value": "/run/kata-containers/shared/containers/81e5f43bc8599c5661e66f959ac28df5bfb30da23c5d583f2dcc6f9e0c5186dc-ce23cfeb91e75aaa-foo/lnk"
+        },
+        {
+          "op": "add",
+          "path": "/symlink_target",
+          "value": "abc"
+        }
+      ]
+    }
+  ]
+}
