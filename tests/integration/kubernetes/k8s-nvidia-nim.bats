@@ -165,9 +165,12 @@ wait_for_nim_pod_ready() {
     local pod="$1"
     local ready_timeout="$2"
     local start_timeout="${NIM_CONTAINER_START_TIMEOUT%s}"
-    local since="${SECONDS}"
+    local since
     local started_at=""
 
+    k8s_wait_pod_be_scheduled "${pod}" || return 1
+
+    since="${SECONDS}"
     while ((SECONDS - since < start_timeout)); do
         started_at="$(kubectl get pod "${pod}" -o jsonpath='{.status.containerStatuses[0].state.running.startedAt}' 2>/dev/null || true)"
         [[ -n "${started_at}" ]] && break

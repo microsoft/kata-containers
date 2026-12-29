@@ -31,6 +31,23 @@ k8s_wait_pod_be_ready() {
 	kubectl wait --timeout="${wait_time}s" --for=condition=ready "pods/${pod_name}"
 }
 
+# Keep scheduling separate from sandbox and container startup.
+k8s_wait_pod_be_scheduled() {
+	local pod="$1"
+	local scheduling_timeout=90s
+
+	if kubectl wait --for=condition=PodScheduled --timeout="${scheduling_timeout}" \
+		--request-timeout="${scheduling_timeout}" "pod/${pod}"; then
+		return 0
+	fi
+
+	echo "${pod}: failed to reach PodScheduled=True (timeout: ${scheduling_timeout})" >&2
+	kubectl describe pod "${pod}" --request-timeout=10s >&2 || true
+	kubectl describe nodes -l katacontainers.io/kata-runtime=true --show-events=false \
+		--request-timeout=10s >&2 || true
+	return 1
+}
+
 # Create a pod with a given number of retries if an output includes a timeout.
 #
 # Parameters:
