@@ -1,0 +1,55 @@
+name: Comment on product coverage
+
+on:
+  workflow_run:
+    workflows: [Product coverage]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-24.04
+    steps:
+      # Keep write access separate from PR code, including for fork PRs.
+      - name: Update coverage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RESULT: ${{ github.event.workflow_run.conclusion }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          head=$(jq -r '.workflow_run | .head_repository.owner.login + ":" + .head_branch' "$GITHUB_EVENT_PATH")
+          pr=$(gh api -X GET "$repo/pulls" -f base=msft-main -f head="$head" -f state=open |
+            jq -r --slurpfile event "$GITHUB_EVENT_PATH" '.[] | select(
+              .head.sha == $event[0].workflow_run.head_sha and
+              .head.repo.id == $event[0].workflow_run.head_repository.id) | .number')
+          if [[ -z "$pr" ]]; then
+            echo "No current PR matches this run; skipping stale result."
+            exit 0
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          result="unavailable"
+          if [[ "$RESULT" == success ]]; then
+            name=$(gh api "$repo/actions/runs/$RUN_ID/artifacts" |
+              jq -r --arg prefix "product-coverage-$ATTEMPT-" '.artifacts[].name | select(startswith($prefix))')
+            if [[ ! "$name" =~ ^product-coverage-$ATTEMPT-(100[.]0|[0-9]{1,2}[.][0-9])$ ]]; then
+              echo "::error::Missing or invalid coverage artifact"
+              exit 1
+            fi
+            result="${BASH_REMATCH[1]}%"
+          fi
+          body="<!-- go-runtime-coverage -->
+          **Overall product line coverage (Go + Rust): $result** · [Details]($url)"
+          comments="$repo/issues/$pr/comments"
+          id=$(gh api --paginate "$comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- go-runtime-coverage -->"))) | .id')
+          if [[ -n "$id" ]]; then
+            gh api --silent -X PATCH "$repo/issues/comments/$id" -f body="$body"
+          else
+            gh api --silent -X POST "$comments" -f body="$body"
+          fi
