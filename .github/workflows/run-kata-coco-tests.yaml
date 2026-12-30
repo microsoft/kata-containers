@@ -191,8 +191,6 @@ jobs:
       AUTHENTICATED_IMAGE_PASSWORD: ${{ secrets.AUTHENTICATED_IMAGE_PASSWORD }}
       SNAPSHOTTER: ${{ matrix.environment.snapshotter }}
       EXPERIMENTAL_FORCE_GUEST_PULL: ${{ matrix.environment.pull_type == 'experimental-force-guest-pull' && matrix.environment.vmm || '' }}
-      # Canary on GitHub-hosted runners only.
-      KATA_TEST_GUEST_FILE_MOUNTS: ${{ matrix.environment.vmm == 'qemu-coco-dev-runtime-rs' }}
       AUTO_GENERATE_POLICY: "yes"
       K8S_TEST_HOST_TYPE: "all"
       CONTAINER_ENGINE: "containerd"
