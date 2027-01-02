@@ -29,6 +29,21 @@ to `"erofs"`. For QEMU, also set `disable_image_nvdimm = true`. With
 
 The guest root filesystem format is independent of the container snapshotter.
 
+For a read-only virtio-pmem guest rootfs on Cloud Hypervisor with `runtime-rs`,
+build an uncompressed image with aligned file data and no legacy NVDIMM
+header:
+
+```sh
+sudo EROFS_DAX=yes ./image_builder.sh -f erofs -o kata-erofs-dax.img <rootfs-dir>
+```
+
+Set `image` to the resulting image, `rootfs_type = "erofs"` and
+`vm_rootfs_driver = "virtio-pmem"` in the CLH configuration. The guest kernel
+must support virtio-pmem and filesystem DAX. `EROFS_DAX=yes` cannot be
+combined with `MEASURED_ROOTFS=yes`. Default EROFS builds remain compressed.
+Run `sudo bash ./tests/dax_erofs.sh` with `erofs-utils`, `parted`, `qemu-img`,
+`sfdisk` and `jq` installed to check the image layout.
+
 To check that a measured (`MEASURED_ROOTFS=yes`) EROFS image still verifies
 against its root hash file once the DAX header is added, run as root, with
 `erofs-utils`, `veritysetup`, `parted` and `qemu-img` installed:

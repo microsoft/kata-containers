@@ -322,8 +322,10 @@ virtio-pmem guest rootfs on KVM, set `vm_rootfs_driver = "virtio-pmem"` and
 point `image` at a DAX-compatible raw image. For ext4, use a journal-free
 filesystem with a DAX-aligned first partition and set `rootfs_type = "ext4"`.
 The image builder's `BUILD_VARIANT=substrate` produces this ext4 layout. The
-default compressed EROFS image is not suitable for DAX, and measured rootfs
-boots via dm-verity do not enable DAX. This opt-in does not change container
+default compressed EROFS image is not suitable for DAX; use the [image
+builder's `EROFS_DAX=yes` option](../../tools/osbuilder/image-builder/README.md)
+for an uncompressed EROFS image. Measured rootfs boots via dm-verity do not
+enable DAX. This opt-in does not change container
 storage; VM templates and snapshots are not supported with a virtio-pmem
 rootfs.
 

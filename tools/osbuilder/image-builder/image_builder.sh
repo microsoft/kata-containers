@@ -13,6 +13,7 @@ set -o pipefail
 
 DOCKER_RUNTIME=${DOCKER_RUNTIME:-runc}
 MEASURED_ROOTFS=${MEASURED_ROOTFS:-no}
+EROFS_DAX=${EROFS_DAX:-no}
 IMAGE_SIZE_ALIGNMENT_MB=${IMAGE_SIZE_ALIGNMENT_MB:-128}
 
 ARCH=${ARCH:-$(uname -m)}
@@ -69,6 +70,8 @@ Options:
 Extra environment variables:
 	BUILD_VARIANT:  "substrate" builds a read-only ext4 image in userspace for
 	                virtio-pmem, without the legacy NVDIMM metadata header.
+	EROFS_DAX:      "yes" builds an uncompressed, DAX-aligned EROFS image for
+	                virtio-pmem without the legacy NVDIMM metadata header.
 	AGENT_BIN:      Use it to change the expected agent binary name
 	AGENT_INIT:     Use kata agent as init process
 	BLOCK_SIZE:     Use to specify the size of blocks in bytes. DEFAULT: 4096
@@ -186,6 +189,7 @@ build_with_container() {
 		   --env NSDAX_BIN="${nsdax_bin}" \
 		   --env SKIP_DAX_HEADER="${SKIP_DAX_HEADER}" \
 		   --env MEASURED_ROOTFS="${MEASURED_ROOTFS}" \
+		   --env EROFS_DAX="${EROFS_DAX}" \
 		   --env SKIP_ROOTFS_CHECK="${SKIP_ROOTFS_CHECK:-no}" \
 		   --env SELINUX="${SELINUX}" \
 		   --env DEBUG="${DEBUG}" \
@@ -718,6 +722,7 @@ create_erofs_rootfs_image() {
 	local image="$2"
 	local block_size="$3"
 	local agent_bin="$4"
+	local part_start="$5"
 
 	if [[ "${block_size}" -ne 4096 ]]; then
 		die "Invalid block size for erofs"
@@ -742,11 +747,19 @@ create_erofs_rootfs_image() {
 	OK "rootfs copied"
 
 	local -r fsimage="$(mktemp)"
+	local -a mkfs_opts=(-b "${block_size}" -Enoinline_data)
+	if [[ "${EROFS_DAX}" != "yes" ]]; then
+		mkfs_opts+=(-zlz4hc)
+	fi
 	# mkfs.erofs defaults to the host page size, 16K on a 64K-page host; the
 	# 4K-page guest kernel rejects anything above its own page size.
-	mkfs.erofs -b "${block_size}" -zlz4hc -Enoinline_data "${fsimage}" "${mount_dir}"
+	mkfs.erofs "${mkfs_opts[@]}" "${fsimage}" "${mount_dir}"
 	local -r img_size="$(stat -c"%s" "${fsimage}")"
-	local img_size_mb="$(((("${img_size}" + 1048576) / 1048576) + 1 + "${rootfs_start}"))"
+	local img_size_mb=$(( (img_size + 1048576) / 1048576 + 1 + part_start ))
+	if [[ "${EROFS_DAX}" == "yes" ]]; then
+		# CLH requires the backing size to be a multiple of 2 MiB.
+		img_size_mb=$(( (img_size_mb + dax_alignment - 1) / dax_alignment * dax_alignment ))
+	fi
 
 	if [[ "${MEASURED_ROOTFS}" == "yes" ]]; then
 		# create_disk places the hash partition at 99% of the disk,
@@ -755,7 +768,7 @@ create_erofs_rootfs_image() {
 		img_size_mb=$(( (img_size_mb * 100 / 99) + 1 ))
 	fi
 
-	create_disk "${image}" "${img_size_mb}" "ext4" "${rootfs_start}"
+	create_disk "${image}" "${img_size_mb}" "ext4" "${part_start}"
 
 	write_partition "${fsimage}" "${image}" 1
 	setup_erofs_verity "${fsimage}" "${image}"
@@ -913,6 +926,17 @@ main() {
 		exit 0
 	fi
 
+	case "${EROFS_DAX}" in
+		yes)
+			[[ "${fs_type}" == erofs && "${BUILD_VARIANT}" != substrate ]] \
+				|| die "EROFS_DAX=yes requires an EROFS image outside the substrate variant"
+			[[ "${MEASURED_ROOTFS}" == no ]] \
+				|| die "EROFS_DAX=yes is incompatible with measured rootfs images"
+			;;
+		no) ;;
+		*) die "EROFS_DAX must be yes or no" ;;
+	esac
+
 	local container_engine
 	if [[ -n "${USE_DOCKER}" ]]; then
 		container_engine="docker"
@@ -945,6 +969,11 @@ main() {
 	fi
 
 	local skip_dax="${SKIP_DAX_HEADER:-no}"
+	local part_start="${rootfs_start}"
+	if [[ "${EROFS_DAX}" == "yes" ]]; then
+		skip_dax=yes
+		part_start="${dax_alignment}"
+	fi
 	local dax_overhead=0
 	if [[ "${skip_dax}" != "yes" ]]; then
 		dax_overhead="${dax_header_sz}"
@@ -954,7 +983,7 @@ main() {
 		# mkfs.erofs accepts an src root dir directory as an input
 		# rather than some device, so no need to guess the device dest size first.
 		create_erofs_rootfs_image "${rootfs}" "${image}" \
-						"${block_size}" "${agent_bin}"
+						"${block_size}" "${agent_bin}" "${part_start}"
 		rootfs_img_size="${erofs_img_size_mb}"
 		img_size=$((rootfs_img_size + dax_overhead))
 	else
@@ -974,7 +1003,7 @@ main() {
 	fi
 
 	if [[ "${fs_type}" == 'erofs' ]]; then
-		check_erofs_superblock "${image}" "$((dax_overhead + rootfs_start))"
+		check_erofs_superblock "${image}" "$((dax_overhead + part_start))"
 	fi
 
 	# shellcheck disable=SC2154
