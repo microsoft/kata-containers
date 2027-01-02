@@ -4,8 +4,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use crate::device::{DeviceContext, DeviceHandler, DeviceInfo, SpecUpdate, BLOCK};
-use crate::linux_abi::ACPI_DEV_PATH;
+use crate::device::{
+    pcipath_to_sysfs, DeviceContext, DeviceHandler, DeviceInfo, SpecUpdate, BLOCK,
+};
+use crate::linux_abi::{
+    create_pci_root_bus_path, pcipath_from_dev_tree_path, ACPI_DEV_PATH, SYSFS_DIR, SYSTEM_DEV_PATH,
+};
 use crate::sandbox::Sandbox;
 use crate::uevent::{wait_for_uevent, Uevent, UeventMatcher};
 use anyhow::{anyhow, bail, Context, Result};
@@ -66,6 +70,36 @@ pub async fn wait_for_pmem_device(sandbox: &Arc<Mutex<Sandbox>>, devpath: &str) 
     Ok(())
 }
 
+pub async fn get_pmem_pci_device_name(
+    sandbox: &Arc<Mutex<Sandbox>>,
+    source: &str,
+) -> Result<String> {
+    let (root_complex, path) = pcipath_from_dev_tree_path(source)?;
+    let root = create_pci_root_bus_path(root_complex);
+    let relative = pcipath_to_sysfs(&format!("{SYSFS_DIR}{root}"), &path)?;
+    let event =
+        wait_for_uevent(sandbox, PmemPciMatcher(format!("{root}{relative}/virtio"))).await?;
+    Ok(format!("{SYSTEM_DEV_PATH}/{}", event.devname))
+}
+
+#[derive(Debug)]
+struct PmemPciMatcher(String);
+
+impl UeventMatcher for PmemPciMatcher {
+    fn is_match(&self, event: &Uevent) -> bool {
+        event.subsystem == BLOCK
+            && event.devpath.starts_with(&self.0)
+            && event.devpath.contains("/ndbus")
+            && event.devname.strip_prefix("pmem").is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            && event
+                .devpath
+                .rsplit_once("/block/")
+                .is_some_and(|(_, name)| name == event.devname)
+    }
+}
+
 #[derive(Debug)]
 pub struct PmemBlockMatcher {
     suffix: String,
@@ -94,6 +128,22 @@ mod tests {
     use super::*;
     use crate::device::test_helpers;
     use rstest::rstest;
+
+    #[test]
+    fn pci_pmem_matcher_uses_the_slot_not_the_device_number() {
+        let matcher = PmemPciMatcher("/devices/pci0000:00/0000:00:06.0/virtio".into());
+        let mut event = create_pmem_uevent("pmem7", 7);
+        event.devpath =
+            "/devices/pci0000:00/0000:00:06.0/virtio4/ndbus0/region7/namespace7.0/block/pmem7"
+                .into();
+        assert!(matcher.is_match(&event));
+        let mut other_slot = event.clone();
+        other_slot.devpath = other_slot.devpath.replace("00:06.0", "00:07.0");
+        assert!(!matcher.is_match(&other_slot));
+        event.devpath.push_str("/pmem7p1");
+        event.devname = "pmem7p1".into();
+        assert!(!matcher.is_match(&event));
+    }
 
     // Helper to create a PMEM uevent
     fn create_pmem_uevent(devname: &str, region: u32) -> crate::uevent::Uevent {

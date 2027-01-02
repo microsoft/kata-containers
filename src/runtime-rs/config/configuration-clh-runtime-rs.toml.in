@@ -171,6 +171,11 @@ reclaim_guest_freed_memory = false
 # storage directly to the guest VM.
 block_device_driver = "virtio-blk-pci"
 
+# Hotplug read-only EROFS container layers as virtio-pmem with DAX.
+# Keep the block driver above for writable layers. Requires CLH with
+# read-only PMEM and a guest agent with EROFS PMEM support.
+# enable_erofs_pmem = false
+
 # Specifies cache-related options for block devices.
 # Denotes whether use of O_DIRECT (bypass the host page cache) is enabled.
 # Default false

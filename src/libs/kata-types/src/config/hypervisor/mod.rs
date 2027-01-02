@@ -238,6 +238,10 @@ pub struct BlockDeviceInfo {
     #[serde(default)]
     pub block_device_driver: String,
 
+    /// Hotplug read-only EROFS container layers as virtio-pmem on Cloud Hypervisor.
+    #[serde(default)]
+    pub enable_erofs_pmem: bool,
+
     /// Block device AIO is the I/O mechanism specially for Qemu
     /// Options:
     ///
@@ -349,6 +353,7 @@ impl Default for BlockDeviceInfo {
     fn default() -> Self {
         Self {
             block_device_driver: String::new(),
+            enable_erofs_pmem: false,
             block_device_aio: String::new(),
             block_device_cache_set: false,
             block_device_cache_direct: false,
@@ -1976,6 +1981,11 @@ impl ConfigOps for Hypervisor {
 
                 // Safe to unwrap() because `hypervisor` is a valid key in the hash map.
                 let hv = conf.hypervisor.get(hypervisor).unwrap();
+                if hv.blockdev_info.enable_erofs_pmem && hypervisor != ch::HYPERVISOR_NAME_CH {
+                    return Err(std::io::Error::other(
+                        "enable_erofs_pmem is supported only with Cloud Hypervisor",
+                    ));
+                }
                 hv.blockdev_info.validate()?;
                 hv.boot_info.validate()?;
                 for extra in &hv.guest_extension_images {

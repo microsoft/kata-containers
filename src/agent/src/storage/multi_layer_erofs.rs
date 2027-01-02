@@ -23,6 +23,7 @@ use tokio::time::sleep;
 use crate::device::block_device_handler::{
     get_virtio_blk_mmio_device_name, get_virtio_blk_pci_device_name,
 };
+use crate::device::nvdimm_device_handler::get_pmem_pci_device_name;
 use crate::device::scsi_device_handler::get_scsi_device_name;
 use crate::linux_abi::pcipath_from_dev_tree_path;
 use crate::mount::baremount;
@@ -31,7 +32,9 @@ use crate::sandbox::Sandbox;
 use crate::storage::{StorageContext, StorageHandler};
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{create_mount_destination, Mounter};
-use kata_types::device::{DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_SCSI_TYPE};
+use kata_types::device::{
+    DRIVER_BLK_MMIO_TYPE, DRIVER_BLK_PCI_TYPE, DRIVER_PMEM_PCI_TYPE, DRIVER_SCSI_TYPE,
+};
 #[cfg(feature = "devicemapper")]
 use kata_types::dmverity::{cleanup_dmverity_devices, create_dmverity_device, DmVerityInfo};
 use kata_types::mount::StorageDevice;
@@ -898,8 +901,21 @@ async fn wait_and_mount_layer(
             "devname" => &dev_path,
             "mount-point" => layer_mount.display(),
         );
-        // EROFS layers must be mounted read-only
-        (nix::mount::MsFlags::MS_RDONLY, "ro".to_string())
+        let data = if layer.driver == DRIVER_PMEM_PCI_TYPE {
+            let mut options = vec!["dax=always".to_string()];
+            for pci_path in layer
+                .options
+                .iter()
+                .filter_map(|o| o.strip_prefix("device="))
+            {
+                let guest_path = get_pmem_pci_device_name(sandbox, pci_path).await?;
+                options.push(format!("device={guest_path}"));
+            }
+            options.join(",")
+        } else {
+            "ro".to_string()
+        };
+        (nix::mount::MsFlags::MS_RDONLY, data)
     } else {
         // For non-EROFS layers, we can apply any specified mount options.
         // Filter out X-kata.* custom options before mount
@@ -943,6 +959,7 @@ async fn resolve_base_device_path(
     sandbox: &Arc<Mutex<Sandbox>>,
 ) -> Result<String> {
     let base_dev_path = match layer.driver.as_str() {
+        DRIVER_PMEM_PCI_TYPE => get_pmem_pci_device_name(sandbox, &layer.source).await?,
         DRIVER_SCSI_TYPE => {
             // For SCSI devices, we need to wait for the device to appear and get its path before mounting.
             get_scsi_device_name(sandbox, &layer.source).await?

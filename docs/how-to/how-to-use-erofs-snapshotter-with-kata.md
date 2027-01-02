@@ -237,6 +237,29 @@ shared_fs = "none"
 > keep `shared_fs = "virtio-fs"` so that non-EROFS containers can still use
 > virtio-fs.
 
+#### Opt in to read-only PMEM layers on Cloud Hypervisor
+
+With a Cloud Hypervisor build that supports read-only virtio-pmem and a
+matching Kata guest agent, set:
+
+```toml
+[hypervisor.clh]
+block_device_driver = "virtio-blk-pci"
+enable_erofs_pmem = true
+```
+
+The guest VM rootfs driver is independent of this setting. The writable
+container layer still uses virtio-blk or the guest-memory upper directory
+when no writable backing image is configured. Each EROFS lower device is
+hotplugged as read-only PMEM and resolved in the guest by its PCI path.
+For file DAX, use uncompressed 4 KiB EROFS images built with
+`-Enoinline_data`, and a guest kernel with virtio-pmem and filesystem DAX.
+
+Images whose length is not a multiple of 2 MiB are copied and padded under
+`/var/lib/kata-containers/pmem` on disk. Snapshotter-owned files are never
+modified. Guest dm-verity, VM templating, and snapshot/restore are not
+supported in this mode. Host fs-verity may still be used.
+
 
 ### Quick Test
 
@@ -394,7 +417,7 @@ If `vmdk` does not appear, you need to rebuild QEMU with VMDK support enabled.
 
 ### Limitations
 
-> **Hypervisor support**: The fsmerged EROFS rootfs feature currently **only
+> **Virtio-blk support**: The fsmerged EROFS rootfs over virtio-blk currently **only
 > supports QEMU** as the hypervisor, because it depends on the VMDK
 > flat-extent descriptor format for merging multiple EROFS layers into a
 > single block device. The following hypervisors do **not** support VMDK

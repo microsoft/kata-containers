@@ -58,6 +58,15 @@ const CH_POLL_TIME_MS: u64 = 50;
 const CLH_TEMPLATE_STATE_FILE: &str = "state.json";
 const CLH_TEMPLATE_CONFIG_FILE: &str = "config.json";
 
+fn supports_readonly_pmem(help: &str) -> bool {
+    help.lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("--pmem "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("--"))
+        .any(|line| line.contains("readonly=on|off"))
+}
+
 #[derive(Debug, PartialEq)]
 enum CloudHypervisorLogLevel {
     Trace,
@@ -513,6 +522,26 @@ impl CloudHypervisorInner {
 
         let path = Path::new(&binary_path).canonicalize()?;
 
+        if cfg.blockdev_info.enable_erofs_pmem {
+            // vm.add-pmem attaches immediately. Old CLH silently ignores readonly,
+            // so check for support before sending any hotplug request.
+            let output = tokio::time::timeout(
+                Duration::from_secs(self.timeout_secs as u64),
+                Command::new(&path)
+                    .arg("--help")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .context("timed out checking Cloud Hypervisor PMEM support")?
+            .context("read Cloud Hypervisor --help")?;
+            ensure!(
+                output.status.success()
+                    && supports_readonly_pmem(&String::from_utf8_lossy(&output.stdout)),
+                "EROFS layer PMEM requires a Cloud Hypervisor build with read-only virtio-pmem"
+            );
+        }
+
         let mut cmd = Command::new(path);
 
         cmd.current_dir("/");
@@ -736,10 +765,10 @@ impl CloudHypervisorInner {
 
     pub(crate) async fn start_vm(&mut self, timeout_secs: i32) -> Result<()> {
         ensure!(
-            !self.uses_pmem_rootfs()
+            !(self.uses_pmem_rootfs() || self.config.blockdev_info.enable_erofs_pmem)
                 || !(self.config.vm_template.boot_from_template
                     || self.config.vm_template.boot_to_be_template),
-            "Cloud Hypervisor VM templates are not supported with a virtio-pmem rootfs"
+            "Cloud Hypervisor VM templates are not supported with virtio-pmem storage"
         );
         self.timeout_secs = timeout_secs;
         self.start_hypervisor(self.timeout_secs).await?;
@@ -802,8 +831,8 @@ impl CloudHypervisorInner {
 
     pub(crate) async fn save_vm(&self) -> Result<()> {
         ensure!(
-            !self.uses_pmem_rootfs(),
-            "Cloud Hypervisor snapshots are not supported with a virtio-pmem rootfs"
+            !(self.uses_pmem_rootfs() || self.config.blockdev_info.enable_erofs_pmem),
+            "Cloud Hypervisor snapshots are not supported with virtio-pmem storage"
         );
         let snapshot_dir = self
             .template_dir()
@@ -1555,6 +1584,16 @@ mod tests {
         assert!(err.to_string().contains("VM templates are not supported"));
         let err = ch.save_vm().await.unwrap_err();
         assert!(err.to_string().contains("snapshots are not supported"));
+    }
+
+    #[test]
+    fn readonly_pmem_probe_does_not_match_a_readonly_disk() {
+        let help = "    --disk <DISK>\n        path=...,readonly=on|off\n    --pmem <PMEM>\n        file=...,discard_writes=on|off\n";
+        assert!(!supports_readonly_pmem(help));
+        assert!(supports_readonly_pmem(&help.replace(
+            "discard_writes=on|off",
+            "discard_writes=on|off,readonly=on|off"
+        )));
     }
 
     #[actix_rt::test]

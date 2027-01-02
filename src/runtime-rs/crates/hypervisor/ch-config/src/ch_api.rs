@@ -144,6 +144,14 @@ pub async fn cloud_hypervisor_vm_netdev_add(
     api_command(api_socket, "PUT", "vm.add-net", Some(body), None).await
 }
 
+pub async fn cloud_hypervisor_vm_pmem_add(
+    api_socket: &ApiSocket,
+    pmem_config: crate::PmemConfig,
+) -> Result<Option<String>> {
+    let body = serde_json::to_string(&pmem_config)?;
+    api_command(api_socket, "PUT", "vm.add-pmem", Some(body), None).await
+}
+
 pub async fn cloud_hypervisor_vm_netdev_add_with_fds(
     api_socket: &ApiSocket,
     net_config: NetConfig,

@@ -18,7 +18,7 @@ use crate::{
     share_fs::{do_get_guest_path, do_get_host_path},
 };
 use agent::Storage;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use hypervisor::{
     device::{
@@ -28,6 +28,8 @@ use hypervisor::{
     virtio_blk_modern::BlockSourceFormat,
     BlockConfigModern, BlockDeviceAio,
 };
+use kata_types::config::hypervisor::VIRTIO_PMEM;
+use kata_types::device::DRIVER_PMEM_PCI_TYPE;
 use kata_types::mount::Mount;
 use kata_types::{
     gpt_disk::{
@@ -58,6 +60,9 @@ const EROFS_MERGED_VMDK: &str = "merged_fs.vmdk";
 const MAX_ROOTFS_LAYER_DEVICES: usize = 129; // 128 EROFS layers + 1 rw layer (129 total)
 /// Default runtime directory for generated multi-layer EROFS metadata.
 pub(crate) const DEFAULT_KATA_GUEST_ROOT_SHARED_FS: &str = "/run/kata-containers/";
+const KATA_PMEM_DIR: &str = "/var/lib/kata-containers/pmem";
+const PMEM_ALIGNMENT: u64 = 2 * 1024 * 1024;
+const RAMFS_MAGIC: nix::sys::statfs::FsType = nix::sys::statfs::FsType(0x8584_58f6);
 /// Template for mkdir option in overlay mount (X-containerd.mkdir.path)
 const X_CONTAINERD_MKDIR_PATH: &str = "X-containerd.mkdir.path=";
 /// Template for mkdir option passed to guest agent (X-kata.mkdir.path)
@@ -368,6 +373,121 @@ async fn extract_block_device_info(
     Ok((storage, device_id))
 }
 
+fn erofs_layer_sources(mount: &Mount) -> impl Iterator<Item = &str> {
+    std::iter::once(mount.source.as_str()).chain(
+        mount
+            .options
+            .iter()
+            .filter_map(|opt| opt.strip_prefix("device=")),
+    )
+}
+
+fn prepare_pmem_layer(
+    source: &Path,
+    pmem_dir: &Path,
+) -> Result<(PathBuf, Option<tempfile::NamedTempFile>)> {
+    let metadata =
+        fs::metadata(source).with_context(|| format!("stat EROFS layer {}", source.display()))?;
+    ensure!(
+        metadata.is_file() && metadata.len() != 0,
+        "PMEM EROFS layer must be a nonempty regular file: {}",
+        source.display()
+    );
+    let size = metadata
+        .len()
+        .checked_next_multiple_of(PMEM_ALIGNMENT)
+        .context("PMEM backing size overflow")?;
+    if size == metadata.len() {
+        return Ok((source.to_path_buf(), None));
+    }
+
+    // Snapshotter images can be immutable or fs-verity protected. Only extend
+    // a private copy, and keep full layer copies off the runtime tmpfs.
+    fs::create_dir_all(pmem_dir).context("create PMEM backing directory")?;
+    let fs_type = nix::sys::statfs::statfs(pmem_dir)?.filesystem_type();
+    ensure!(
+        fs_type != nix::sys::statfs::TMPFS_MAGIC && fs_type != RAMFS_MAGIC,
+        "PMEM backing directory must not be on tmpfs or ramfs: {}",
+        pmem_dir.display()
+    );
+    let mut image = tempfile::Builder::new()
+        .prefix("erofs-")
+        .tempfile_in(pmem_dir)
+        .context("create padded PMEM backing image")?;
+    let mut input =
+        fs::File::open(source).with_context(|| format!("open EROFS layer {}", source.display()))?;
+    let copied = std::io::copy(&mut input, image.as_file_mut())
+        .with_context(|| format!("copy EROFS layer {}", source.display()))?;
+    ensure!(
+        copied == metadata.len(),
+        "EROFS layer changed size while copying"
+    );
+    image
+        .as_file()
+        .set_len(size)
+        .context("pad PMEM backing image")?;
+    Ok((image.path().to_path_buf(), Some(image)))
+}
+
+async fn attach_pmem_layer(
+    device_manager: &RwLock<DeviceManager>,
+    mount: &Mount,
+    container_path: &str,
+    pmem_dir: &Path,
+    device_ids: &mut Vec<String>,
+    cleanup_paths: &mut Vec<PathBuf>,
+) -> Result<Storage> {
+    let mut storage = Storage {
+        driver: DRIVER_PMEM_PCI_TYPE.to_string(),
+        fs_type: EROFS_ROOTFS_TYPE.to_string(),
+        mount_point: container_path.to_string(),
+        options: vec![
+            "X-kata.overlay-lower".into(),
+            "X-kata.multi-layer=true".into(),
+        ],
+        ..Default::default()
+    };
+    for (index, source) in erofs_layer_sources(mount).enumerate() {
+        let (path, image) = prepare_pmem_layer(Path::new(source), pmem_dir)?;
+        let config = BlockConfigModern {
+            driver_option: VIRTIO_PMEM.to_string(),
+            path_on_host: path
+                .into_os_string()
+                .into_string()
+                .map_err(|path| anyhow!("PMEM backing path is not UTF-8: {path:?}"))?,
+            is_readonly: true,
+            ..Default::default()
+        };
+        let device = do_handle_device(device_manager, &DeviceConfig::BlockCfgModern(config))
+            .await
+            .with_context(|| format!("hotplug EROFS PMEM layer {source}"))?;
+        let DeviceType::BlockModern(device) = device else {
+            return Err(anyhow!("expected an EROFS PMEM block device"));
+        };
+        let device = device.lock().await;
+        device_ids.push(device.device_id.clone());
+        if let Some(image) = image {
+            cleanup_paths.push(
+                image
+                    .into_temp_path()
+                    .keep()
+                    .context("retain PMEM backing image")?,
+            );
+        }
+        let pci_path = device
+            .config
+            .pci_path
+            .as_ref()
+            .context("missing EROFS PMEM PCI path")?;
+        if index == 0 {
+            storage.source = pci_path.to_string();
+        } else {
+            storage.options.push(format!("device={pci_path}"));
+        }
+    }
+    Ok(storage)
+}
+
 /// EROFS Multi-Layer Rootfs with overlay support
 ///
 /// Handles the EROFS Multi-Layer where rootfs consists of:
@@ -380,13 +500,12 @@ pub(crate) struct ErofsMultiLayerRootfs {
     // Writable layer storage (upper layer), typically ext4 and optional when
     // the agent creates a /run-backed upper.
     rwlayer_storage: Option<Storage>,
-    // Read-only EROFS layer storages (lower layers), one per partition in GPT mode
+    // Read-only EROFS lower-layer storages.
     erofs_storages: Vec<Storage>,
-    // Temporary host files used by VMDK-backed rootfs layouts (GPT
-    // leading-metadata image, padding images, and descriptor), removed after
-    // device teardown.
+    // Temporary backing files for VMDK layouts or aligned PMEM copies, removed
+    // after device teardown.
     cleanup_paths: Vec<PathBuf>,
-    // Container-scoped runtime directory that may only contain generated helper artifacts.
+    // Only remove generated backing artifacts under this directory.
     generated_artifacts_dir: PathBuf,
 }
 
@@ -416,6 +535,30 @@ impl ErofsMultiLayerRootfs {
 
         let blkdev_info = get_block_device_info(device_manager).await;
         let block_driver = blkdev_info.block_device_driver.clone();
+        let use_pmem = blkdev_info.enable_erofs_pmem;
+        let pmem_layers: Vec<_> = if use_pmem {
+            let layers: Vec<_> = rootfs_mounts
+                .iter()
+                .filter(|mnt| mnt.fs_type.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE))
+                .collect();
+            for mount in &layers {
+                let options = mount
+                    .options
+                    .iter()
+                    .filter_map(|opt| {
+                        opt.split_once('=')
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                    })
+                    .collect();
+                ensure!(
+                    extract_dmverity_annotation(&options).is_none(),
+                    "EROFS layer PMEM does not support dm-verity; disable enable_erofs_pmem for verified layers"
+                );
+            }
+            layers
+        } else {
+            Vec::new()
+        };
 
         // Check block device count limit
         let expected_device_count = rootfs_mounts
@@ -424,7 +567,11 @@ impl ErofsMultiLayerRootfs {
                 m.fs_type.eq_ignore_ascii_case(RW_LAYER_ROOTFS_TYPE)
                     || m.fs_type.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE)
             })
-            .count();
+            .count()
+            + pmem_layers
+                .iter()
+                .map(|mount| erofs_layer_sources(mount).skip(1).count())
+                .sum::<usize>();
 
         // TODO(Alex Lyn): fsmerge mode with single erofs mount and multiple device= options
         // may require multiple block devices if containerd does not merge layers into one file.
@@ -509,6 +656,9 @@ impl ErofsMultiLayerRootfs {
                     device_ids.push(device_id);
                 }
                 fmt if fmt.eq_ignore_ascii_case(EROFS_ROOTFS_TYPE) => {
+                    if use_pmem {
+                        continue;
+                    }
                     // Mount[1]: erofs layers -> virtio-blk via VMDK /dev/vdX2
                     //
                     // Two modes are supported:
@@ -862,6 +1012,46 @@ impl ErofsMultiLayerRootfs {
             }
         }
 
+        let generated_artifacts_dir = if use_pmem {
+            PathBuf::from(kata_types::prefix_with_rootless_dir(KATA_PMEM_DIR))
+        } else {
+            PathBuf::from(kata_types::prefix_with_rootless_dir(
+                DEFAULT_KATA_GUEST_ROOT_SHARED_FS,
+            ))
+            .join(sid)
+            .join(cid)
+        };
+        for mount in pmem_layers {
+            match attach_pmem_layer(
+                device_manager,
+                mount,
+                &container_path,
+                &generated_artifacts_dir,
+                &mut device_ids,
+                &mut cleanup_paths,
+            )
+            .await
+            {
+                Ok(storage) => erofs_storages.push(storage),
+                Err(err) => {
+                    let rootfs = Self {
+                        guest_path: container_path,
+                        device_ids,
+                        rwlayer_storage,
+                        erofs_storages,
+                        cleanup_paths,
+                        generated_artifacts_dir,
+                    };
+                    if let Err(cleanup) = rootfs.cleanup(device_manager).await {
+                        return Err(err.context(format!(
+                            "also failed to roll back EROFS devices: {cleanup:#}"
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         if device_ids.is_empty() {
             return Err(anyhow!("no devices attached for multi-layer erofs rootfs"));
         }
@@ -883,11 +1073,7 @@ impl ErofsMultiLayerRootfs {
             rwlayer_storage,
             erofs_storages,
             cleanup_paths,
-            generated_artifacts_dir: PathBuf::from(kata_types::prefix_with_rootless_dir(
-                DEFAULT_KATA_GUEST_ROOT_SHARED_FS,
-            ))
-            .join(sid)
-            .join(cid),
+            generated_artifacts_dir,
         })
     }
 }
@@ -943,7 +1129,7 @@ impl Rootfs for ErofsMultiLayerRootfs {
             dm.try_remove_device(device_id).await?;
         }
 
-        // Remove temporary VMDK files (GPT leading metadata, padding, descriptor).
+        // Remove generated VMDK files or padded PMEM backing images.
         for file_path in &self.cleanup_paths {
             safely_remove_file(file_path, &self.generated_artifacts_dir)?;
         }
@@ -989,6 +1175,33 @@ mod tests {
     use super::{is_erofs_multi_layer, EROFS_ROOTFS_TYPE, RW_LAYER_ROOTFS_TYPE};
     use kata_types::mount::Mount;
     use std::path::PathBuf;
+
+    #[test]
+    fn pmem_padding_never_resizes_snapshotter_images() {
+        use super::{prepare_pmem_layer, PMEM_ALIGNMENT};
+        use std::fs;
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        source.write_all(b"layer data").unwrap();
+        let (copy, temporary) = prepare_pmem_layer(source.path(), dir.path()).unwrap();
+        assert_eq!(fs::read(source.path()).unwrap(), b"layer data");
+        assert_eq!(fs::metadata(&copy).unwrap().len(), PMEM_ALIGNMENT);
+        let mut bytes = [0; 11];
+        fs::File::open(&copy)
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        assert_eq!(&bytes, b"layer data\0");
+        drop(temporary);
+        assert!(!copy.exists());
+
+        source.as_file().set_len(PMEM_ALIGNMENT).unwrap();
+        let (path, temporary) = prepare_pmem_layer(source.path(), dir.path()).unwrap();
+        assert_eq!(path, source.path());
+        assert!(temporary.is_none());
+    }
 
     fn mount(fs_type: &str, options: &[&str]) -> Mount {
         Mount {

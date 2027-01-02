@@ -18,20 +18,20 @@ use crate::ProtectionDeviceConfig;
 use crate::ShareFsConfig;
 use crate::ShareFsDevice;
 use crate::VmmState;
-use crate::{BlockConfigModern, BlockDeviceModern};
+use crate::{BlockConfigModern, BlockDeviceModern, KATA_NVDIMM_DEV_TYPE};
 use anyhow::{anyhow, ensure, Context, Result};
 use ch_config::ch_api::cloud_hypervisor_vm_device_add;
 use ch_config::ch_api::{
     cloud_hypervisor_vm_blockdev_add, cloud_hypervisor_vm_device_remove,
     cloud_hypervisor_vm_fs_add, cloud_hypervisor_vm_netdev_add_with_fds,
-    cloud_hypervisor_vm_vsock_add, PciDeviceInfo, VmRemoveDeviceData,
+    cloud_hypervisor_vm_pmem_add, cloud_hypervisor_vm_vsock_add, PciDeviceInfo, VmRemoveDeviceData,
 };
 use ch_config::convert::{DEFAULT_DISK_QUEUES, DEFAULT_DISK_QUEUE_SIZE, DEFAULT_NUM_PCI_SEGMENTS};
-use ch_config::DiskConfig;
 use ch_config::ImageType;
 use ch_config::{
     net_util::MacAddr, DeviceConfig, FsConfig, NetConfig, ProtectionDevConfig, VsockConfig,
 };
+use ch_config::{DiskConfig, PmemConfig};
 use kata_sys_util::netns::NetnsGuard;
 use kata_types::config::hypervisor::RateLimiterConfig;
 use kata_types::rootless::is_rootless;
@@ -336,8 +336,36 @@ impl CloudHypervisorInner {
             (dev.device_id.clone(), dev.config.clone())
         };
 
-        let disk_config = self.make_disk_config(&config)?;
+        if config.driver_option == KATA_NVDIMM_DEV_TYPE {
+            let pmem = self.make_pmem_config(&config, &device_id)?;
+            let response = cloud_hypervisor_vm_pmem_add(&self.api_socket, pmem).await?;
+            let result = (|| -> Result<PciPath> {
+                let detail = response.context("missing CLH PMEM hotplug response")?;
+                let info: PciDeviceInfo =
+                    serde_json::from_str(&detail).context("parse CLH PMEM hotplug response")?;
+                ensure!(
+                    info.id == device_id,
+                    "unexpected CLH PMEM device ID {}",
+                    info.id
+                );
+                Self::clh_pci_info_to_path(&info.bdf)
+            })();
+            self.device_ids.insert(device_id.clone(), device_id.clone());
+            match result {
+                Ok(path) => device.lock().await.config.pci_path = Some(path),
+                Err(err) => {
+                    if let Err(remove) = self.inner_remove_device(&device_id).await {
+                        return Err(err.context(format!(
+                            "also failed to roll back PMEM hotplug: {remove:#}"
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+            return Ok(DeviceType::BlockModern(device));
+        }
 
+        let disk_config = self.make_disk_config(&config)?;
         let response = cloud_hypervisor_vm_blockdev_add(&self.api_socket, disk_config).await?;
 
         if let Some(detail) = response {
@@ -354,6 +382,31 @@ impl CloudHypervisorInner {
         }
 
         Ok(DeviceType::BlockModern(device))
+    }
+
+    fn make_pmem_config(&self, config: &BlockConfigModern, id: &str) -> Result<PmemConfig> {
+        ensure!(
+            self.config.blockdev_info.enable_erofs_pmem,
+            "Cloud Hypervisor container PMEM requires enable_erofs_pmem"
+        );
+        ensure!(
+            config.is_readonly && matches!(config.source, BlockSourceFormat::Raw),
+            "Cloud Hypervisor PMEM layer devices require a read-only raw image"
+        );
+        let file = PathBuf::from(&config.path_on_host);
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("stat PMEM image {file:?}"))?;
+        ensure!(
+            metadata.is_file() && metadata.len() != 0 && metadata.len().is_multiple_of(2 * 1024 * 1024),
+            "Cloud Hypervisor PMEM requires a regular file of nonzero size aligned to 2 MiB: {file:?}"
+        );
+        Ok(PmemConfig {
+            file,
+            id: Some(id.to_string()),
+            readonly: true,
+            ..Default::default()
+        })
     }
 
     async fn handle_network_device(&mut self, device: NetworkDevice) -> Result<DeviceType> {
@@ -476,10 +529,14 @@ impl CloudHypervisorInner {
                     let config = block_device.lock().await.config.clone();
 
                     if self.is_vm_boot_file(&config.path_on_host) {
-                        // Already handled through the VmConfig payload/disks.
+                        // VmConfig already handles the guest rootfs.
                         continue;
                     }
 
+                    ensure!(
+                        config.driver_option != KATA_NVDIMM_DEV_TYPE,
+                        "Cloud Hypervisor only supports hotplug for PMEM layer devices"
+                    );
                     info!(sl!(), "cold-plugging block device {:?}", &config);
 
                     boot_disks.push(self.make_disk_config(&config)?);
@@ -664,6 +721,11 @@ mod tests {
                 attach_count: 0,
                 config: BlockConfigModern {
                     path_on_host: path.into(),
+                    driver_option: if path == "/rootfs.img" {
+                        KATA_NVDIMM_DEV_TYPE.into()
+                    } else {
+                        String::new()
+                    },
                     serial_override: serial.into(),
                     is_readonly: true,
                     ..Default::default()
