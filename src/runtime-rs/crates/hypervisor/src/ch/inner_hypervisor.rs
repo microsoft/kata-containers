@@ -14,9 +14,9 @@ use crate::utils::set_process_credentials;
 use crate::utils::vm_cleanup;
 use crate::utils::{bytes_to_megs, get_jailer_root, get_sandbox_path, megs_to_bytes};
 use crate::MemoryConfig;
-use crate::VM_ROOTFS_DRIVER_BLK;
 use crate::{VcpuThreadIds, VmmState};
-use anyhow::{anyhow, Context, Result};
+use crate::{VM_ROOTFS_DRIVER_BLK, VM_ROOTFS_DRIVER_PMEM};
+use anyhow::{anyhow, ensure, Context, Result};
 use ch_config::ch_api::cloud_hypervisor_vm_netdev_add_with_fds;
 use ch_config::{
     ch_api::{
@@ -74,6 +74,13 @@ pub enum GuestProtectionError {
 }
 
 impl CloudHypervisorInner {
+    fn uses_pmem_rootfs(&self) -> bool {
+        let boot = &self.config.boot_info;
+        !boot.image.is_empty()
+            && boot.initrd.is_empty()
+            && boot.vm_rootfs_driver == VM_ROOTFS_DRIVER_PMEM
+    }
+
     async fn start_hypervisor(&mut self, timeout_secs: i32) -> Result<()> {
         self.cloud_hypervisor_launch(timeout_secs)
             .await
@@ -95,9 +102,11 @@ impl CloudHypervisorInner {
 
         let enable_debug = cfg.debug_info.enable_debug;
 
-        // Note that the configuration option hypervisor.block_device_driver is not used.
-        // NVDIMM is not supported for Cloud Hypervisor.
-        let rootfs_driver = VM_ROOTFS_DRIVER_BLK;
+        let rootfs_driver = if self.uses_pmem_rootfs() {
+            VM_ROOTFS_DRIVER_PMEM
+        } else {
+            VM_ROOTFS_DRIVER_BLK
+        };
 
         let rootfs_type = match cfg.boot_info.rootfs_type.is_empty() {
             true => DEFAULT_CH_ROOTFS_TYPE,
@@ -219,6 +228,18 @@ impl CloudHypervisorInner {
 
         if let Some(detail) = response {
             debug!(sl!(), "vm boot response: {:?}", detail);
+        }
+
+        if self.uses_pmem_rootfs() {
+            // Older CLH versions silently ignore readonly. Check before vm.boot
+            // opens the image so they cannot start with writable PMEM.
+            let info = cloud_hypervisor_vm_info(&self.api_socket)
+                .await
+                .context("verify Cloud Hypervisor read-only rootfs PMEM configuration")?;
+            ensure!(
+                matches!(info.config.pmem.as_deref(), Some([root]) if root.readonly && !root.discard_writes),
+                "Cloud Hypervisor did not accept read-only rootfs PMEM; use a build with read-only virtio-pmem support"
+            );
         }
 
         if let Some(network_devices) = network_devices {
@@ -714,6 +735,12 @@ impl CloudHypervisorInner {
     }
 
     pub(crate) async fn start_vm(&mut self, timeout_secs: i32) -> Result<()> {
+        ensure!(
+            !self.uses_pmem_rootfs()
+                || !(self.config.vm_template.boot_from_template
+                    || self.config.vm_template.boot_to_be_template),
+            "Cloud Hypervisor VM templates are not supported with a virtio-pmem rootfs"
+        );
         self.timeout_secs = timeout_secs;
         self.start_hypervisor(self.timeout_secs).await?;
 
@@ -774,6 +801,10 @@ impl CloudHypervisorInner {
     }
 
     pub(crate) async fn save_vm(&self) -> Result<()> {
+        ensure!(
+            !self.uses_pmem_rootfs(),
+            "Cloud Hypervisor snapshots are not supported with a virtio-pmem rootfs"
+        );
         let snapshot_dir = self
             .template_dir()
             .ok_or_else(|| anyhow!("template memory path has no parent directory"))?;
@@ -1474,9 +1505,7 @@ mod tests {
         let image = crate::kernel_param::tests::rootfs_image();
         let mut ch = CloudHypervisorInner::default();
         ch.config.boot_info.image = image.path().to_str().unwrap().into();
-        // CLH always attaches the root image as virtio-blk, regardless of the
-        // configured container block driver or a requested pmem rootfs driver.
-        ch.config.boot_info.vm_rootfs_driver = crate::VM_ROOTFS_DRIVER_PMEM.into();
+        ch.config.boot_info.vm_rootfs_driver = VM_ROOTFS_DRIVER_BLK.into();
         ch.config.blockdev_info.block_device_driver = "virtio-scsi".into();
 
         for verity in [
@@ -1495,6 +1524,37 @@ mod tests {
                 assert!(params.contains("dm-mod.waitfor=PARTUUID=603f58ab-01,PARTUUID=603f58ab-02"));
             }
         }
+    }
+
+    #[actix_rt::test]
+    async fn test_pmem_rootfs_kernel_params() {
+        let mut config = HypervisorConfig::default();
+        config.boot_info.image = "/pmem-rootfs.img".into();
+        config.boot_info.vm_rootfs_driver = VM_ROOTFS_DRIVER_PMEM.into();
+        config.boot_info.rootfs_type = "ext4".into();
+        config.blockdev_info.block_device_driver = "virtio-scsi".into();
+        let mut ch = CloudHypervisorInner::default();
+        ch.set_hypervisor_config(config);
+
+        let params = ch.get_kernel_params().await.unwrap();
+        assert!(params
+            .split_whitespace()
+            .any(|arg| arg == "root=/dev/pmem0p1"));
+        assert!(params.contains("rootflags=dax,"));
+        assert!(!params.contains("PARTUUID"));
+    }
+
+    #[actix_rt::test]
+    async fn test_pmem_rootfs_rejects_templates_and_snapshots() {
+        let mut ch = CloudHypervisorInner::default();
+        ch.config.boot_info.image = "/pmem-rootfs.img".into();
+        ch.config.boot_info.vm_rootfs_driver = VM_ROOTFS_DRIVER_PMEM.into();
+        ch.config.vm_template.boot_from_template = true;
+
+        let err = ch.start_vm(1).await.unwrap_err();
+        assert!(err.to_string().contains("VM templates are not supported"));
+        let err = ch.save_vm().await.unwrap_err();
+        assert!(err.to_string().contains("snapshots are not supported"));
     }
 
     #[actix_rt::test]

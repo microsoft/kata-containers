@@ -317,7 +317,15 @@ The following versions are used in this release (from [versions.yaml](../../vers
 > For the latest hypervisor versions, see the [versions.yaml](../../versions.yaml) file in the Kata Containers repository.
 
 The pinned Cloud Hypervisor binary includes [read-only virtio-pmem support](https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9625).
-Kata's Rust runtime does not configure PMEM for Cloud Hypervisor and continues to use its existing configuration.
+Kata's Rust runtime uses virtio-blk by default. To opt in to a read-only
+virtio-pmem guest rootfs on KVM, set `vm_rootfs_driver = "virtio-pmem"` and
+point `image` at a DAX-compatible raw image. For ext4, use a journal-free
+filesystem with a DAX-aligned first partition and set `rootfs_type = "ext4"`.
+The image builder's `BUILD_VARIANT=substrate` produces this ext4 layout. The
+default compressed EROFS image is not suitable for DAX, and measured rootfs
+boots via dm-verity do not enable DAX. This opt-in does not change container
+storage; VM templates and snapshots are not supported with a virtio-pmem
+rootfs.
 
 ## References
 

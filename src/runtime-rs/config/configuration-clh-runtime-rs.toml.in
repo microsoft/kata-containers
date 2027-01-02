@@ -20,10 +20,9 @@ image = "@IMAGEPATH@"
 #   - erofs (default)
 rootfs_type = @DEFROOTFSTYPE@
 
-# Block storage driver to be used for the VM rootfs is backed
-# by a block device.
-#
-# virtio-pmem is not supported with Cloud Hypervisor.
+# Driver used to attach the VM rootfs: virtio-blk-pci (default) or virtio-pmem.
+# virtio-pmem requires a DAX-compatible raw image and a Cloud Hypervisor
+# build with read-only virtio-pmem support. VM templates are not supported.
 vm_rootfs_driver = "@VMROOTFSDRIVER_CLH@"
 
 # Path to the firmware.

@@ -12,7 +12,7 @@ use crate::{
 use anyhow::Result;
 use kata_types::config::default::DEFAULT_CH_ENTROPY_SOURCE;
 use kata_types::config::hypervisor::Hypervisor as HypervisorConfig;
-use kata_types::config::hypervisor::{CpuInfo, MachineInfo, MemoryInfo};
+use kata_types::config::hypervisor::{CpuInfo, MachineInfo, MemoryInfo, VIRTIO_PMEM};
 use kata_types::config::BootInfo;
 use std::convert::TryFrom;
 use std::fs;
@@ -75,8 +75,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
         // Note how CH handles the different image types:
         //
         // - An initrd/initramfs is specified in PayloadConfig.
-        // - An image is specified in DiskConfig.
-        //   Note: pmem is not used as it's not properly supported by Cloud Hypervisor.
+        // - An image is specified in PmemConfig or DiskConfig.
         let boot_info = cfg.boot_info;
 
         let use_initrd = !boot_info.initrd.is_empty();
@@ -97,10 +96,15 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
 
         let mut disks: Vec<DiskConfig> = vec![];
 
-        if use_image {
+        let pmem = if use_image && boot_info.vm_rootfs_driver == VIRTIO_PMEM {
+            let root = PmemConfig::try_from(&boot_info).map_err(VmConfigError::PmemError)?;
+            Some(vec![root])
+        } else if use_image {
             let disk = DiskConfig::try_from(boot_info).map_err(VmConfigError::DiskError)?;
-
             disks.push(disk);
+            None
+        } else {
+            None
         };
 
         // Append the cold-plugged block devices (such as the initdata image)
@@ -143,6 +147,7 @@ impl TryFrom<NamedHypervisorConfig> for VmConfig {
             fs,
             net,
             devices: host_devices,
+            pmem,
             disks,
             vsock: Some(vsock),
             rng,
@@ -464,7 +469,7 @@ impl TryFrom<&BootInfo> for PmemConfig {
 
         let cfg = PmemConfig {
             file: PathBuf::from(file),
-            discard_writes: true,
+            readonly: true,
 
             ..Default::default()
         };
@@ -579,7 +584,7 @@ mod tests {
 
         let pmem_config = PmemConfig {
             file: PathBuf::from(image),
-            discard_writes: true,
+            readonly: true,
 
             ..Default::default()
         };
@@ -1488,6 +1493,16 @@ mod tests {
             ..Default::default()
         };
 
+        let mut pmem_boot = named_hypervisor_cfg_with_image_and_kernel.clone();
+        pmem_boot.cfg.boot_info.vm_rootfs_driver = VIRTIO_PMEM.into();
+        let boot_disk = make_bootinfo_diskconfig_objects("initdata").1;
+        pmem_boot.boot_disks = Some(vec![boot_disk.clone()]);
+        let pmem_vmconfig = VmConfig {
+            pmem: Some(vec![make_bootinfo_pmemconfig_objects(image).1]),
+            disks: Some(vec![boot_disk]),
+            ..vmconfig_with_image_and_kernel.clone()
+        };
+
         let named_hypervisor_cfg_with_image_and_kernel_bad_cpu = NamedHypervisorConfig {
             kernel_params: kernel_params.to_string(),
             sandbox_path: sandbox_path.into(),
@@ -1561,6 +1576,8 @@ mod tests {
 
             ..Default::default()
         };
+        let mut initrd_with_pmem_driver = named_hypervisor_cfg_with_initrd.clone();
+        initrd_with_pmem_driver.cfg.boot_info.vm_rootfs_driver = VIRTIO_PMEM.into();
 
         //------------------------------
 
@@ -1653,6 +1670,14 @@ mod tests {
                 result: Ok(vmconfig_with_image_and_kernel),
             },
             TestData {
+                cfg: pmem_boot,
+                result: Ok(pmem_vmconfig),
+            },
+            TestData {
+                cfg: initrd_with_pmem_driver,
+                result: Ok(vmconfig_with_initrd.clone()),
+            },
+            TestData {
                 cfg: named_hypervisor_cfg_with_initrd,
                 result: Ok(vmconfig_with_initrd),
             },
@@ -1665,9 +1690,14 @@ mod tests {
 
             if !d.cfg.cfg.boot_info.image.is_empty() {
                 if let Ok(config) = &result {
-                    // CLH v54.0 rejects boot disks without an explicit format.
                     let json = serde_json::to_value(config).unwrap();
-                    assert_eq!(json["disks"][0]["image_type"], "Raw", "{}", msg);
+                    if d.cfg.cfg.boot_info.vm_rootfs_driver == VIRTIO_PMEM {
+                        assert_eq!(json["pmem"][0]["readonly"], true, "{msg}");
+                        assert_eq!(json["pmem"][0]["discard_writes"], false, "{msg}");
+                    } else {
+                        // CLH v54.0 rejects boot disks without an explicit format.
+                        assert_eq!(json["disks"][0]["image_type"], "Raw", "{msg}");
+                    }
                 }
             }
 
