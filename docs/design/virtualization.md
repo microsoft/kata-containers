@@ -308,13 +308,16 @@ The following versions are used in this release (from [versions.yaml](../../vers
 
 | Hypervisor | Version | Repository |
 |------------|---------|------------|
-| Cloud Hypervisor | v54.1 | https://github.com/cloud-hypervisor/cloud-hypervisor |
+| Cloud Hypervisor | [`f2d1eb932c2e`](https://github.com/cloud-hypervisor/cloud-hypervisor/commit/f2d1eb932c2e49cdec6720b3f7ac8543a38fc9ea) (post-v55.0) | https://github.com/cloud-hypervisor/cloud-hypervisor |
 | Firecracker | v1.17.0 | https://github.com/firecracker-microvm/firecracker |
 | QEMU | v10.2.1 | https://github.com/qemu/qemu |
 | Dragonball | builtin | https://github.com/kata-containers/kata-containers/tree/main/src/dragonball |
 
 > **Note:** Dragonball is integrated into the Kata Containers Rust runtime and does not have a separate version number.
 > For the latest hypervisor versions, see the [versions.yaml](../../versions.yaml) file in the Kata Containers repository.
+
+The pinned Cloud Hypervisor binary includes [read-only virtio-pmem support](https://github.com/cloud-hypervisor/cloud-hypervisor/pull/9625).
+Kata's Rust runtime does not configure PMEM for Cloud Hypervisor and continues to use its existing configuration.
 
 ## References
 

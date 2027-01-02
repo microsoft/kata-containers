@@ -97,6 +97,10 @@ if [[ -n "${features}" ]]; then
 	force_build_from_source="true"
 fi
 
+if [[ "${cloud_hypervisor_version}" =~ ^[[:xdigit:]]{40}$ ]]; then
+	force_build_from_source="true"
+fi
+
 if [[ "${force_build_from_source}" == "true" ]]; then
 	info "Build cloud-hypervisor from source as it's been request via the force_build_from_source flag"
 	build_clh_from_source
